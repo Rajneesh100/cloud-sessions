@@ -144,6 +144,17 @@ An **allowlist**, with a never-sync check over every repo path before each commi
 - **Permission prompts:** command `.md` files carry `allowed-tools: Bash(cloud-sessions:*)`.
 - **README states plainly** that this is backup + restore, plus a `pull` command (M2) for a second live machine. It is not real-time two-way sync.
 
+## Workspace manifest (user request, 2026-11-21)
+- **What gets recorded:**
+  - Each project's launch folder (`cwd`, taken from the SessionStart hook's stdin, and seeded from transcripts at setup).
+  - Every git repo found under that folder, up to depth 4, skipping `node_modules` and `.venv`. For each repo: relative path, branch, HEAD sha, unpushed-commit count, uncommitted-changes flag, and all remote URLs.
+- **Where it lives:** `~/.cloud-sessions/ws/<enc>.txt`, synced encrypted as `p/<enc>/ws/<mid>`.
+- **When it is refreshed:** daily (with the reconcile) and whenever a new project folder appears.
+- **On restore:**
+  - The manifest's `cwd` drives the folder mapping.
+  - `--clone` runs `git clone` for each repo into the remapped folder and checks out the same branch. It falls back to HTTPS with the gh login when SSH keys aren't set up yet.
+  - Repos whose commit was never pushed, or which had uncommitted work, are reported: that work cannot be recreated.
+
 ## Milestones
 | Phase | Scope | Exit criteria |
 |---|---|---|

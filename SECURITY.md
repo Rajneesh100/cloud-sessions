@@ -22,8 +22,17 @@ What the encryption still buys you:
 
 Lost the GitHub account itself? Run `cloud-sessions recovery-code` (in your own terminal, never in a chat) and keep the printed key in a password manager.
 
-## Known limits (v0.1)
+## What a reader of the data repo can see without the key
+File contents (transcripts, memory, settings, workspace manifests) are encrypted. The tree and commit metadata are not:
+- **Session UUIDs**, and the project folder names each session belonged to. These names encode the absolute path, for example `c--Users-you-Desktop-myproject`.
+- **Names of the files in each session folder**, for example `subagents/agent-<id>.jsonl` and `tool-results/...`.
+- **Under `h/`, the names of your agents, commands, skills, plans and todos files**, for example `h/agents/reviewer.md`.
+- **Machine ids** (derived from the hostname) and the times of every sync.
+- **Approximate sizes:** stream byte offsets are in the chunk names, so how much you wrote per session over time is visible.
+
+## Known limits (v0.2)
 - **The data key is cached in plain form** at `~/.cloud-sessions/dk` (mode 600). Moving it to the OS keychain is planned.
-- **Path names are not encrypted.** The repo's paths show session UUIDs and Claude's project folder names (for example `c--Users-you-Desktop-myproject`). File contents are encrypted.
+- **The derived keys are passed to `openssl` as command-line arguments** (`-K`, `-hmac`). Other processes of the same user, or an administrator, can see them in the process list while a sync runs. Feeding keys through pipes instead is planned.
+- **The blob MAC binds the leaf name but not the full path.** Someone who can write to the data repo, meaning one of your own machines' deploy keys, could move a valid blob to another path.
 - **A write deploy key can force-push its machine's branch.** Personal private repos can't protect branches. Keep backups of important machines' branches, or revoke keys of lost machines quickly.
 - **Pausing (`cloud-sessions pause`) stops uploads only.** The local transcript still contains whatever you pasted.

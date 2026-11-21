@@ -8,6 +8,7 @@ cloud-sessions is a Claude Code plugin. It quietly backs up every local session 
 - transcripts and subagent logs
 - per-project memory
 - plans, todos
+- a manifest of the git repos in each project folder (so restore can clone them back)
 - `settings.json`, `CLAUDE.md`, keybindings, agents, commands, skills, output styles
 - your plugin marketplaces list
 
@@ -47,10 +48,12 @@ claude plugin install cloud-sessions@cloud-sessions
 
 ```
 /cloud-sessions:setup      # finds your existing backup and fetches the key from the vault
-/cloud-sessions:restore    # shows where each project will go, asks you, then restores
+/cloud-sessions:restore    # shows where each project and repo will go, asks you, then restores (and clones repos)
 ```
 
 Restore puts each project under the same path relative to your new home folder, if that folder exists (for example `/Users/raj/code/app` → `C:\Users\raj\code\app`). Otherwise it uses `~/restored/<name>`, and you can override any row with `--map`. Restore never overwrites a longer or different local file.
+
+**Workspace repos too.** For every project folder, cloud-sessions records the git repos inside it: path, branch, commit and remotes. On restore it can `git clone` them all back into place on the same branch. Commits that were never pushed, and uncommitted changes, can't be recreated, so restore lists them.
 
 ## Commands
 

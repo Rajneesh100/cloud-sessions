@@ -8,21 +8,23 @@
 # Portable bash (3.2+) plus git, openssl, gzip and coreutils. gh is used only
 # by setup and restore.
 
-CS_VERSION=0.1.0
+CS_VERSION=0.2.0
 set -u
 umask 077
 
 CSH=${CLOUD_SESSIONS_HOME:-$HOME/.cloud-sessions}
 GD=$CSH/repo.git
-T=$CSH/tmp
+T=$CSH/tmp.$$             # per-process scratch dir, so two processes never share one
 CHUNK_MAX=33554432        # 32 MiB of plaintext per chunk
 COMMIT_MAX=20971520       # start a new commit after ~20 MiB of encrypted data
+COMMIT_ENTRIES=400        # ...or after this many entries
 WHOLE_MAX=52428800        # whole files above 50 MiB are skipped
 QUIET_S=10                # push after 10 s without changes...
 MAXWAIT_S=60              # ...or 60 s after the first unpushed change
 IDLE_S=120                # worker exits after 2 min idle
 STALE_S=600               # a lock without heartbeat for 10 min is stale
-CRCHAR=$(printf '\r')     # native Windows openssl ends lines with CRLF
+CRCHAR=$'\r'              # native Windows openssl ends lines with CRLF
+HBPID=
 
 # ---------------------------------------------------------------- utilities
 
@@ -39,12 +41,21 @@ warn() { log "WARN $*"; printf '%s\n' "$*" >> "$CSH/warn" 2>/dev/null; }
 
 g() { git --git-dir="$GD" -c core.quotePath=false "$@"; }
 
-# Quote a path for fast-import (C-style) when it needs it.
+# Tree listings as "sha<TAB>path" / "path", NUL-safe (paths never contain newlines).
+tree_names() { g ls-tree -r -z --name-only "$1" | tr '\0' '\n'; }
+tree_shas() { g ls-tree -r -z "$1" | tr '\0' '\n' | awk -F'\t' '{ split($1, a, " "); print a[3] "\t" $2 }'; }
+
+# Sets FQ to a path quoted for fast-import when it needs it.
 fq() {
   case $1 in
-    *[\"\\]*|\"*|*' '*) local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s" ;;
-    *) printf '%s' "$1" ;;
+    *[\"\\]*|\"*|*' '*) FQ=${1//\\/\\\\}; FQ=${FQ//\"/\\\"}; FQ="\"$FQ\"" ;;
+    *) FQ=$1 ;;
   esac
+}
+
+norm_root() {
+  case $CR in *\\*|[A-Za-z]:*) command -v cygpath >/dev/null 2>&1 && CR=$(cygpath -u "$CR") ;; esac
+  CR=${CR%/}
 }
 
 claude_root() {
@@ -52,7 +63,7 @@ claude_root() {
   elif [ -n "${USERPROFILE:-}" ] && command -v cygpath >/dev/null 2>&1; then CR="$(cygpath -u "$USERPROFILE")/.claude"
   else CR=$HOME/.claude
   fi
-  CR=${CR%/}
+  norm_root
 }
 
 user_home() {
@@ -63,17 +74,27 @@ user_home() {
   UHOME=${UHOME%/}
 }
 
+to_posix() {  # to_posix path -> P (posix form of a native or posix path)
+  P=$1
+  case $P in *\\*|[A-Za-z]:*) command -v cygpath >/dev/null 2>&1 && P=$(cygpath -u "$P") ;; esac
+}
+
+native_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
 load_config() {
   [ -f "$CSH/config" ] || return 1
   local k v
+  C_REPO= C_VAULT= C_REMOTE= C_VAULT_REMOTE= MID= CR=
   while IFS='=' read -r k v; do
     case $k in
       repo) C_REPO=$v ;; vault) C_VAULT=$v ;; remote) C_REMOTE=$v ;;
       vault_remote) C_VAULT_REMOTE=$v ;; mid) MID=$v ;; root) CR=$v ;;
     esac
   done < "$CSH/config"
-  [ -n "${CR:-}" ] || claude_root
-  [ -n "${MID:-}" ] || return 1
+  if [ -n "$CR" ]; then norm_root; else claude_root; fi
+  [ -n "$MID" ] || return 1
   REF=refs/heads/m/$MID
 }
 
@@ -83,9 +104,22 @@ set_config() {  # set_config key value
   mv -f "$tmp" "$f"
 }
 
+json_escape() {
+  local s
+  s=$(printf '%s' "$1" | LC_ALL=C tr '\n\t\r' '   ' | LC_ALL=C tr -d '\000-\037\177')
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}
+  printf '%s' "$s"
+}
+
+cleanup() {
+  lock_release
+  [ -d "$T" ] && rm -rf "$T"
+  return 0
+}
+
 # ---------------------------------------------------------------- crypto
 # Data key (DK): 64 hex chars, kept in the vault repo, cached in $CSH/dk.
-# Subkeys: EK (AES-256-CTR), MK (HMAC-SHA256 over chunks), NK (content names).
+# Subkeys: EK (AES-256-CTR), MK (HMAC-SHA256 over blobs), NK (content names).
 
 hmac_hex() {  # hmac_hex key < data  -> sets HX
   HX=$(openssl dgst -sha256 -hmac "$1")
@@ -99,21 +133,31 @@ derive_keys() {
   hmac_hex "$dk" < <(printf 'cloud-sessions enc v1'); EK=$HX
   hmac_hex "$dk" < <(printf 'cloud-sessions mac v1'); MK=$HX
   hmac_hex "$dk" < <(printf 'cloud-sessions name v1'); NK=$HX
-  [ ${#EK} -eq 64 ] && [ ${#MK} -eq 64 ] && [ ${#NK} -eq 64 ]
+  hmac_hex "$NK" < <(printf 'cloud-sessions keycheck'); KC=${HX:0:16}
+  [ ${#EK} -eq 64 ] && [ ${#MK} -eq 64 ] && [ ${#NK} -eq 64 ] && [ ${#KC} -eq 16 ]
 }
 
-# Chunk = "CS1:<iv hex>\n" + AES-256-CTR(gzip(plain)) + HMAC(MK, name "\n" header ciphertext)
+# IVs are drawn from one bulk `openssl rand` call per 32 chunks.
+IVS=
+next_iv() {
+  if [ ${#IVS} -lt 32 ]; then IVS=$(openssl rand -hex 512) || return 1; IVS=${IVS%$CRCHAR}; fi
+  IV=${IVS:0:32}; IVS=${IVS:32}
+}
+
+# Blob = "CS1:<iv hex>\n" + AES-256-CTR(gzip(plain)) + HMAC(MK, name "\n" header ciphertext)
 enc_file() {  # enc_file src name out
-  local iv; iv=$(openssl rand -hex 16) || return 1; iv=${iv%$CRCHAR}
-  { printf 'CS1:%s\n' "$iv"; gzip -6n < "$1" | openssl enc -aes-256-ctr -K "$EK" -iv "$iv"; } > "$3.b" || return 1
-  { printf '%s\n' "$2"; cat "$3.b"; } | openssl dgst -sha256 -hmac "$MK" -binary > "$3.m" || return 1
-  cat "$3.b" "$3.m" > "$3" && rm -f "$3.b" "$3.m"
+  next_iv || return 1
+  printf 'CS1:%s\n' "$IV" > "$3" || return 1
+  gzip -6n < "$1" | openssl enc -aes-256-ctr -K "$EK" -iv "$IV" >> "$3"
+  local ps=("${PIPESTATUS[@]}")
+  [ "${ps[0]}" = 0 ] && [ "${ps[1]}" = 0 ] || return 1
+  { printf '%s\n' "$2"; cat "$3"; } | openssl dgst -sha256 -hmac "$MK" -binary >> "$3"
 }
 
-dec_file() {  # dec_file chunk name  -> plaintext on stdout
+dec_file() {  # dec_file blob name  -> plaintext on stdout
   local f=$1 hdr size
   IFS= read -r hdr < "$f"
-  case $hdr in CS1:*) ;; *) echo "bad chunk header: $2" >&2; return 1 ;; esac
+  case $hdr in CS1:*) ;; *) echo "bad blob header: $2" >&2; return 1 ;; esac
   size=$(wc -c < "$f"); size=$((size + 0))
   head -c $((size - 32)) "$f" > "$f.b"
   tail -c 32 "$f" > "$f.m"
@@ -124,13 +168,22 @@ dec_file() {  # dec_file chunk name  -> plaintext on stdout
   local rc=$?; rm -f "$f.b" "$f.m"; return $rc
 }
 
-name16() {  # name16 < data -> sets H16 (keyed content name)
+# Keyed content names for files given relative to a directory.
+# hash_names dir listfile -> "relpath<TAB>h16" lines
+hash_names() {
+  [ -s "$2" ] || return 0
+  ( cd "$1" && tr '\n' '\0' < "$2" | xargs -0 openssl dgst -sha256 -hmac "$NK" -r 2>/dev/null ) | tr -d '\r' |
+    awk '{ if (match($0, /^[0-9a-f]+ [ *]/)) print substr($0, RLENGTH + 1) "\t" substr($0, 1, 16)
+           else if (match($0, /\)= [0-9a-f]+$/)) { p = substr($0, 1, RSTART - 1); sub(/^[^(]*\(/, "", p); print p "\t" substr($0, RSTART + 3, 16) } }'
+}
+
+name16() {  # name16 < data -> sets H16
   hmac_hex "$NK"; H16=${HX:0:16}
 }
 
 # ---------------------------------------------------------------- lock
 
-hb_write() { tick; printf '%s\n' "$NOW" > "$CSH/lock/hb.tmp" 2>/dev/null && mv -f "$CSH/lock/hb.tmp" "$CSH/lock/hb" 2>/dev/null; }
+hb_write() { tick; printf '%s\n' "$NOW" > "$CSH/lock/hb.tmp.$$" 2>/dev/null && mv -f "$CSH/lock/hb.tmp.$$" "$CSH/lock/hb" 2>/dev/null; }
 
 lock_alive() {
   [ -d "$CSH/lock" ] || return 1
@@ -155,6 +208,15 @@ lock_take() {
   fi
   hb_write
   printf '%s\n' "$$" > "$CSH/lock/pid.tmp" && mv -f "$CSH/lock/pid.tmp" "$CSH/lock/pid"
+  # Background heartbeat for as long as we hold the lock, so a long sync or
+  # push is never mistaken for a stale lock.
+  ( trap - EXIT
+    while sleep 30; do
+      kill -0 $$ 2>/dev/null || exit 0
+      lock_owned || exit 0
+      hb_write
+    done ) < /dev/null > /dev/null 2>&1 &
+  HBPID=$!
   return 0
 }
 
@@ -163,21 +225,38 @@ lock_owned() {
   [ "$pid" = "$$" ]
 }
 
-lock_release() { lock_owned && rm -rf "$CSH/lock"; }
+lock_release() {
+  [ -n "$HBPID" ] && { kill "$HBPID" 2>/dev/null; HBPID=; }
+  lock_owned && rm -rf "$CSH/lock"
+  return 0
+}
+
+# Waits for the lock, asking a running worker to finish its cycle and yield.
+lock_wait() {
+  local tries=0
+  : > "$CSH/yield"
+  until lock_take; do
+    tries=$((tries + 1))
+    [ $tries -gt ${1:-240} ] && { rm -f "$CSH/yield"; return 1; }
+    sleep 1
+  done
+  rm -f "$CSH/yield"
+}
 
 # ---------------------------------------------------------------- scanning
 
 # Directories under the Claude root that are never synced (secrets, caches,
 # machine-specific state, or regenerable data).
-PRUNE='plugins skills/synced file-history cache shell-snapshots session-env sessions ide backups debug statsig logs telemetry paste-cache image-cache downloads projects/*/*/file-history'
+PRUNE='plugins skills/synced file-history cache shell-snapshots session-env sessions ide backups debug statsig logs telemetry paste-cache image-cache downloads'
 
 list_candidates() {  # list_candidates full(0|1) -> "size path" lines
   local newer=() p prune=()
   [ "$1" = 0 ] && newer=(-newer "$CSH/stamp")
   for p in $PRUNE; do prune+=(-o -path "$CR/$p"); done
-  find "$CR" \( -path "$CR/.git" "${prune[@]}" \) -prune -o -type f ${newer[@]+"${newer[@]}"} -exec wc -c {} + 2>/dev/null
+  find -H "$CR" \( -name .git "${prune[@]}" \) -prune -o -type f ${newer[@]+"${newer[@]}"} -exec wc -c {} + 2>/dev/null
   [ -f "$CR/plugins/known_marketplaces.json" ] &&
     find "$CR/plugins/known_marketplaces.json" ${newer[@]+"${newer[@]}"} -exec wc -c {} + 2>/dev/null
+  [ -d "$CSH/ws" ] && find "$CSH/ws" -type f -name '*.txt' ${newer[@]+"${newer[@]}"} -exec wc -c {} + 2>/dev/null
   return 0
 }
 
@@ -185,15 +264,12 @@ list_candidates() {  # list_candidates full(0|1) -> "size path" lines
 # project already has a marker in the repo (else the first one) keeps
 # s/<sid>/. The others are stored as s/<sid>@<project>/.
 dup_scan() {
-  local f sid pkey seen=' ' dups=' '
-  for f in "$CR"/projects/*/*.jsonl; do
-    [ -e "$f" ] || continue
-    sid=${f##*/}; sid=${sid%.jsonl}
-    case $seen in *" $sid "*) dups="$dups$sid " ;; *) seen="$seen$sid " ;; esac
-  done
-  [ "$dups" = ' ' ] && return 0
-  for sid in $dups; do
-    local win=
+  local sid f pkey win
+  printf '%s\n' "$CR"/projects/*/*.jsonl |
+    awk -F/ '{ s = $NF; sub(/\.jsonl$/, "", s); c[s]++ } END { for (s in c) if (c[s] > 1) print s }' > "$T/dupsids"
+  [ -s "$T/dupsids" ] || return 0
+  while IFS= read -r sid; do
+    win=
     for f in "$CR"/projects/*/"$sid".jsonl; do
       pkey=${f%/*}; pkey=${pkey##*/}
       if grep -qxF "s/$sid/p/$pkey" "$T/tree" 2>/dev/null; then win=$pkey; break; fi
@@ -203,37 +279,52 @@ dup_scan() {
       [ -z "$win" ] && win=$pkey
       [ "$pkey" = "$win" ] || printf '%s\t%s\n' "$sid" "$pkey"
     done
-  done
+  done < "$T/dupsids"
 }
 
-# Joins the repo tree with the candidate list. Output (tab separated):
-#   L size local logical end anchor maxgen   append-only log (*.jsonl)
-#   W size local logical curname             whole file
-#   P sidkey pkey                            project marker needed
+# Joins the repo tree with the candidate list. Empty fields are "-".
+# Output (tab separated):
+#   L size local logical end aleaf zleaf maxgen   append-only log (*.jsonl)
+#   W size local logical curhash root rel          whole file (root c = Claude dir, w = workspace dir)
+#   P sidkey pkey                                  project marker needed
+#   X rel                                          name git cannot store (skipped)
 PLAN_AWK='
 function leafdir(path,   n, a) { n = split(path, a, "/"); LEAF = a[n]; DIR = substr(path, 1, length(path) - length(LEAF) - 1) }
+function d(x) { return x == "" ? "-" : x }
+BEGIN { CR = ENVIRON["CS_CRP"]; WSP = ENVIRON["CS_WSP"]; MID = ENVIRON["CS_MID"] }
 FILENAME == ARGV[1] {
   leafdir($0)
   if (LEAF ~ /^[0-9]+-[0-9]+$/ && length(LEAF) == 25) { e = substr(LEAF, 14) + 0; if (e > END_[DIR]) END_[DIR] = e }
-  else if (LEAF ~ /^=[0-9a-f]+$/) W[DIR] = substr(LEAF, 2)
+  else if (LEAF ~ /^=[0-9a-f]+(-[0-9]+)?$/) { h = substr(LEAF, 2); sub(/-.*/, "", h); W[DIR] = h }
   else if (LEAF ~ /^a[0-9]+-[0-9a-f]+$/) A[DIR] = LEAF
+  else if (LEAF ~ /^z[0-9]+-[0-9a-f]+$/) { ze = substr(LEAF, 2); sub(/-.*/, "", ze); if (!(DIR in ZE) || ze + 0 > ZE[DIR]) { ZE[DIR] = ze + 0; Z[DIR] = LEAF } }
   if ($0 ~ /^s\/[^\/]+\/p\/[^\/]+$/) { split($0, q, "/"); MK[q[2] SUBSEP q[4]] = 1 }
   if (DIR ~ /\.g[0-9]+$/) { b = DIR; sub(/\.g[0-9]+$/, "", b); gn = DIR; sub(/^.*\.g/, "", gn); if (gn + 0 > G[b]) G[b] = gn + 0 }
   next
 }
 FILENAME == ARGV[2] { split($0, q, "\t"); DUP[q[1] SUBSEP q[2]] = 1; next }
+FILENAME == ARGV[3] { BAD[$0] = 1; next }
 {
   line = $0
   if (!match(line, /^ *[0-9]+ /)) next
   size = substr(line, 1, RLENGTH - 1) + 0; path = substr(line, RLENGTH + 1)
-  if (substr(path, 1, length(CR)) != CR) next
-  rel = substr(path, length(CR) + 1)
-  if (rel in SEEN) next
-  SEEN[rel] = 1
+  root = ""
+  if (substr(path, 1, length(CR)) == CR) { root = "c"; rel = substr(path, length(CR) + 1) }
+  else if (WSP != "" && substr(path, 1, length(WSP)) == WSP) { root = "w"; rel = substr(path, length(WSP) + 1) }
+  else next
+  if ((root SUBSEP rel) in SEEN) next
+  SEEN[root, rel] = 1
   n = split(rel, p, "/"); bn = p[n]
+  for (i = 1; i <= n; i++) {
+    c = tolower(p[i])
+    if (c == ".git" || c ~ /^git~[0-9]/ || c ~ /^\.git[ .]/ || p[i] ~ /[. ]$/ || p[i] ~ /[\\:\t]/) { print "X\t" rel; next }
+  }
   if (bn ~ /^\.credentials\.json$|\.local\.json$|^\.env|\.pem$|\.key$|\.p12$|^id_(rsa|dsa|ecdsa|ed25519)|^\.claude\.json/) next
   kind = ""; main = 0
-  if (p[1] == "projects") {
+  if (root == "w") {
+    if (n != 1 || bn !~ /\.txt$/) next
+    logical = "p/" substr(bn, 1, length(bn) - 4) "/ws/" MID; kind = "W"
+  } else if (p[1] == "projects") {
     if (n < 3) next
     enc = p[2]
     if (n == 3 && bn ~ /\.jsonl$/) {
@@ -251,15 +342,64 @@ FILENAME == ARGV[2] { split($0, q, "\t"); DUP[q[1] SUBSEP q[2]] = 1; next }
   } else if (rel ~ /^(settings\.json|CLAUDE\.md|keybindings\.json|plugins\/known_marketplaces\.json)$/ || rel ~ /^(agents|commands|output-styles|plans|todos|skills|hooks|rules)\//) {
     logical = "h/" rel; kind = "W"
   } else next
-  if (logical ~ /\t|\n/) next
+  if (logical in BAD) next
   if (kind == "L") {
     e = END_[logical] + 0
-    if (size != e) printf "L\t%d\t%s\t%s\t%d\t%s\t%d\n", size, path, logical, e, A[logical], G[logical] + 0
+    if (size != e) printf "L\t%d\t%s\t%s\t%d\t%s\t%s\t%d\n", size, path, logical, e, d(A[logical]), d(Z[logical]), G[logical] + 0
     if (main && !((sk SUBSEP enc) in MK)) printf "P\t%s\t%s\n", sk, enc
   } else {
-    printf "W\t%d\t%s\t%s\t%s\n", size, path, logical, W[logical]
+    printf "W\t%d\t%s\t%s\t%s\t%s\t%s\n", size, path, logical, d(W[logical]), root, rel
   }
 }'
+
+# Workspace manifest: every git repo under each project's launch folder.
+ws_scan() {
+  [ -d "$CSH/origins" ] || return 0
+  mkdir -p "$CSH/ws"
+  user_home
+  local o enc cwd pc gdir r rel remotes branch head ahead dirty
+  for o in "$CSH/origins"/*; do
+    [ -f "$o" ] || continue
+    enc=${o##*/}; IFS= read -r cwd < "$o"
+    to_posix "$cwd"; pc=${P%/}
+    [ -d "$pc" ] || continue
+    # Never crawl a whole home folder, drive root or the Claude dir.
+    case $pc in "$UHOME"|/|/[a-zA-Z]|"$CR"|"$CR"/*) continue ;; esac
+    {
+      printf 'cwd\t%s\n' "$cwd"
+      find "$pc" -maxdepth 4 \( -name node_modules -o -name .venv -o -name venv -o -name vendor -o -name target -o -name dist \) -prune \
+        -o -name .git -print -prune 2>/dev/null | sort |
+      while IFS= read -r gdir; do
+        r=${gdir%/.git}; rel=${r#"$pc"}; rel=${rel#/}; [ -n "$rel" ] || rel=.
+        remotes=$(git -C "$r" config --get-regexp '^remote\..*\.url$' 2>/dev/null | sed 's/^remote\.\(.*\)\.url /\1=/' | tr '\n' ' ')
+        branch=$(git -C "$r" symbolic-ref -q --short HEAD 2>/dev/null)
+        head=$(git -C "$r" rev-parse -q --verify HEAD 2>/dev/null)
+        ahead=$(git -C "$r" rev-list --count '@{u}..HEAD' 2>/dev/null) || ahead='?'
+        dirty=$(git -C "$r" status --porcelain --untracked-files=no 2>/dev/null | head -1 | wc -l | tr -d ' ')
+        printf 'repo\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rel" "${branch:--}" "${head:--}" "${ahead:-?}" "${dirty:-0}" "${remotes% }"
+      done
+    } > "$T/ws.txt"
+    cmp -s "$T/ws.txt" "$CSH/ws/$enc.txt" || mv -f "$T/ws.txt" "$CSH/ws/$enc.txt"
+  done
+  return 0
+}
+
+# Records project launch folders from existing transcripts (first cwd record).
+seed_origins() {
+  mkdir -p "$CSH/origins"
+  local dir enc f cwd
+  for dir in "$CR"/projects/*/; do
+    [ -d "$dir" ] || continue
+    dir=${dir%/}; enc=${dir##*/}
+    [ -f "$CSH/origins/$enc" ] && continue
+    for f in "$dir"/*.jsonl; do
+      [ -f "$f" ] || continue
+      cwd=$(head -c 65536 "$f" | grep -o -m1 '"cwd":"[^"]*"' | sed 's/^"cwd":"//; s/"$//; s/\\\\/\\/g')
+      [ -n "$cwd" ] && { printf '%s\n' "$cwd" > "$CSH/origins/$enc"; break; }
+    done
+  done
+  : > "$CSH/ws-dirty"
+}
 
 # ---------------------------------------------------------------- sync
 
@@ -267,27 +407,47 @@ FI_BYTES=0; FI_N=0
 
 fi_blob() {  # fi_blob repo_path file
   local sz; sz=$(wc -c < "$2"); sz=$((sz + 0))
-  { printf 'M 100644 inline %s\ndata %d\n' "$(fq "$1")" "$sz"; cat "$2"; printf '\n'; } >> "$T/fi"
+  fq "$1"
+  { printf 'M 100644 inline %s\ndata %d\n' "$FQ" "$sz"; cat "$2"; printf '\n'; } >> "$T/fi"
   FI_BYTES=$((FI_BYTES + sz)); FI_N=$((FI_N + 1))
 }
 
-fi_empty() { printf 'M 100644 inline %s\ndata 0\n\n' "$(fq "$1")" >> "$T/fi"; FI_N=$((FI_N + 1)); }
+fi_empty() { fq "$1"; printf 'M 100644 inline %s\ndata 0\n\n' "$FQ" >> "$T/fi"; FI_N=$((FI_N + 1)); }
+
+commit_maybe() {
+  if [ $FI_BYTES -ge $COMMIT_MAX ] || [ $FI_N -ge $COMMIT_ENTRIES ]; then commit_fi; else return 0; fi
+}
 
 commit_fi() {  # commit whatever is queued in $T/fi; 0 = ok
   [ -s "$T/fi" ] || return 0
-  local old new msg
+  lock_owned || { log "lost lock before commit"; return 1; }
+  local old new cur msg rc
   old=$(g rev-parse -q --verify "$REF^0" 2>/dev/null)
   tick
   msg="sync $FI_N entries ($FI_BYTES bytes) from $MID"
+  rm -f "$T/marks"
   {
-    printf 'commit %s\ncommitter cloud-sessions <cloud-sessions@localhost> %s +0000\ndata %d\n%s\n' "$REF" "$NOW" ${#msg} "$msg"
+    printf 'commit %s\nmark :1\ncommitter cloud-sessions <cloud-sessions@localhost> %s +0000\ndata %d\n%s\n' "$REF" "$NOW" ${#msg} "$msg"
     [ -n "$old" ] && printf 'from %s\n' "$old"
     cat "$T/fi"
     printf '\n'
-  } | g fast-import --quiet 2>> "$CSH/log"
-  new=$(g rev-parse -q --verify "$REF^0" 2>/dev/null)
-  if [ -z "$new" ] || [ "$new" = "$old" ]; then log "fast-import failed"; return 1; fi
-  if [ -n "$old" ] && [ "$(g rev-parse -q --verify "$new^1")" != "$old" ]; then log "branch moved concurrently"; return 1; fi
+  } | g fast-import --quiet --export-marks="$T/marks" 2> "$T/fi.err"
+  rc=${PIPESTATUS[1]}
+  if [ "$rc" != 0 ]; then
+    cat "$T/fi.err" >> "$CSH/log"
+    # A path git refuses would wedge every future cycle: remember and skip it.
+    local bad; bad=$(sed -n "s/.*invalid path '\(.*\)'.*/\1/p" "$T/fi.err" | head -1)
+    if [ -n "$bad" ]; then
+      printf '%s\n' "${bad%/*}" >> "$CSH/badpaths"
+      warn "skipping a file git cannot store: ${bad%/*}"
+    fi
+    log "fast-import failed (rc $rc)"
+    : > "$T/fi"; FI_BYTES=0; FI_N=0
+    return 1
+  fi
+  new=$(sed -n 's/^:1 //p' "$T/marks")
+  cur=$(g rev-parse -q --verify "$REF^0" 2>/dev/null)
+  if [ -z "$new" ] || [ "$new" != "$cur" ]; then log "commit not on branch (concurrent writer?)"; return 1; fi
   : > "$T/fi"; FI_BYTES=0; FI_N=0
   local c=0; IFS= read -r c 2>/dev/null < "$CSH/commits"; c=$((c + 1))
   if [ $c -ge 50 ]; then g repack -d -q --geometric=2 >/dev/null 2>&1 || g repack -d -q >/dev/null 2>&1; c=0; fi
@@ -296,64 +456,96 @@ commit_fi() {  # commit whatever is queued in $T/fi; 0 = ok
   return 0
 }
 
-sync_log() {  # sync_log size local logical end anchor maxgen
-  local S=$1 f=$2 L=$3 E=$4 anchor=$5 gen=$6 n len hh
+# Hash a list of files in $T (by name) with NK; sets H_<name> via HN array order.
+hash_tmp() {  # hash_tmp f1 [f2] -> HA, HB (first 16 hex of each)
+  local out; out=$(cd "$T" && openssl dgst -sha256 -hmac "$NK" -r "$@" 2>/dev/null | tr -d '\r')
+  HA=${out:0:16}
+  HB=; [ $# -gt 1 ] && { HB=${out#*$'\n'}; HB=${HB:0:16}; }
+}
+
+sync_log() {  # sync_log size local logical end aleaf zleaf maxgen
+  local S=$1 f=$2 L=$3 E=$4 aleaf=$5 zleaf=$6 gen=$7 n len k ze rewrite=0
+  [ "$aleaf" = - ] && aleaf=; [ "$zleaf" = - ] && zleaf=
   if [ "$S" -lt "$E" ]; then
     rewrite=1
-  else
-    rewrite=0
-    if [ "$E" -gt 0 ] && [ -n "$anchor" ]; then
-      len=${anchor#a}; len=${len%%-*}
-      name16 < <(head -c "$len" "$f")
-      [ "a$len-$H16" = "$anchor" ] || rewrite=1
+  elif [ "$E" -gt 0 ]; then
+    # The bytes we already synced must still be there: check the head and the
+    # last 4 KB before the synced end.
+    local files=()
+    if [ -n "$aleaf" ]; then len=${aleaf#a}; len=${len%%-*}; head -c "$len" "$f" > "$T/ah"; files+=(ah); fi
+    if [ -n "$zleaf" ]; then
+      ze=${zleaf#z}; ze=${ze%%-*}
+      if [ "$ze" -eq "$E" ]; then
+        k=$E; [ $k -gt 4096 ] && k=4096
+        tail -c +$((E - k + 1)) "$f" | head -c "$k" > "$T/zh"; files+=(zh)
+      fi
+    fi
+    if [ ${#files[@]} -gt 0 ]; then
+      hash_tmp "${files[@]}"
+      local i=0 want got
+      for k in "${files[@]}"; do
+        if [ $i = 0 ]; then got=$HA; else got=$HB; fi
+        if [ "$k" = ah ]; then want=${aleaf#*-}; else want=${zleaf#*-}; fi
+        [ "$got" = "$want" ] || rewrite=1
+        i=1
+      done
     fi
   fi
   if [ $rewrite = 1 ]; then
     # Never delete: move the old stream aside as <logical>.g<N> and start over.
-    printf 'R %s %s\n' "$(fq "$L")" "$(fq "$L.g$((gen + 1))")" >> "$T/fi"
+    local fa fb; fq "$L"; fa=$FQ; fq "$L.g$((gen + 1))"; fb=$FQ
+    printf 'R %s %s\n' "$fa" "$fb" >> "$T/fi"
     warn "file was rewritten, previous version kept as $L.g$((gen + 1)): ${f#$CR/}"
-    E=0
+    E=0; zleaf=
   fi
   n=$((S - E)); [ $n -gt 0 ] || return 0
   if [ "$E" -eq 0 ]; then head -c "$n" "$f" > "$T/new"; else tail -c +$((E + 1)) "$f" | head -c "$n" > "$T/new"; fi
   local got; got=$(wc -c < "$T/new"); got=$((got + 0))
   [ "$got" -eq "$n" ] || { log "short read on ${f#$CR/}"; return 0; }
   # Only whole lines: a trailing partial line waits for the next cycle.
-  if [ "$(tail -c 1 "$T/new" | wc -l)" -eq 0 ]; then
+  if [ -n "$(tail -c 1 "$T/new")" ]; then
     local part; part=$(LC_ALL=C awk 'END { print length($0) }' "$T/new")
     n=$((n - part)); [ $n -gt 0 ] || return 0
     head -c "$n" "$T/new" > "$T/new2" && mv -f "$T/new2" "$T/new"
   fi
+  local Enew=$((E + n))
+  # Anchors: head (first <=4 KB, written once) and tail (last <=4 KB before the new end).
+  k=$Enew; [ $k -gt 4096 ] && k=4096
+  if [ $n -ge $k ]; then tail -c "$k" "$T/new" > "$T/zt"; else tail -c +$((Enew - k + 1)) "$f" | head -c "$k" > "$T/zt"; fi
   if [ "$E" -eq 0 ]; then
     len=$n; [ $len -gt 4096 ] && len=4096
-    name16 < <(head -c "$len" "$T/new")
-    fi_empty "$L/a$len-$H16"
+    head -c "$len" "$T/new" > "$T/at"
+    hash_tmp at zt
+    fi_empty "$L/a$len-$HA"; local zh=$HB
+  else
+    hash_tmp zt; local zh=$HA
   fi
+  if [ -n "$zleaf" ]; then fq "$L/$zleaf"; printf 'D %s\n' "$FQ" >> "$T/fi"; fi
+  fi_empty "$L/z$Enew-$zh"
   local off=0 m name src
   while [ $off -lt $n ]; do
     m=$((n - off)); [ $m -gt $CHUNK_MAX ] && m=$CHUNK_MAX
     if [ $off -eq 0 ] && [ $m -eq $n ]; then src=$T/new
     else tail -c +$((off + 1)) "$T/new" | head -c "$m" > "$T/piece"; src=$T/piece
     fi
-    name=$(printf '%012d-%012d' $((E + off)) $((E + off + m)))
+    printf -v name '%012d-%012d' $((E + off)) $((E + off + m))
     enc_file "$src" "$name" "$T/chunk" || { log "encrypt failed"; return 1; }
     fi_blob "$L/$name" "$T/chunk"
     off=$((off + m))
-    if [ $FI_BYTES -ge $COMMIT_MAX ]; then commit_fi || return 1; fi
+    commit_maybe || return 1
   done
   return 0
 }
 
-sync_whole() {  # sync_whole size local logical curname
-  local S=$1 f=$2 L=$3 cur=$4
-  name16 < "$f" || return 0
-  [ "$H16" = "$cur" ] && return 0
+sync_whole() {  # sync_whole size local logical newhash
+  local S=$1 f=$2 L=$3 h=$4
   if [ "$S" -gt $WHOLE_MAX ]; then warn "skipped (over 50 MiB): ${f#$CR/}"; return 0; fi
-  enc_file "$f" "=$H16" "$T/chunk" || return 1
-  [ -n "$cur" ] && printf 'D %s\n' "$(fq "$L")" >> "$T/fi"
-  fi_blob "$L/=$H16" "$T/chunk"
-  if [ $FI_BYTES -ge $COMMIT_MAX ]; then commit_fi || return 1; fi
-  return 0
+  cp "$f" "$T/snap" 2>/dev/null || return 0     # vanished: try again next cycle
+  tick
+  enc_file "$T/snap" "=$h-$NOW" "$T/chunk" || { log "encrypt failed: $L"; return 1; }
+  fq "$L"; printf 'D %s\n' "$FQ" >> "$T/fi"
+  fi_blob "$L/=$h-$NOW" "$T/chunk"
+  commit_maybe
 }
 
 # One scan + commit cycle. Returns 0 on success (with or without changes).
@@ -364,35 +556,58 @@ sync_once() {
   { [ -f "$CSH/stamp" ] && [ ! -e "$CSH/reconcile" ]; } || full=1
   [ -d "$CR" ] || { log "no Claude dir at $CR"; return 1; }
   if g rev-parse -q --verify "$REF^0" >/dev/null 2>&1; then
-    g ls-tree -r --name-only "$REF" > "$T/tree" || return 1
+    tree_names "$REF" > "$T/tree" || return 1
   else
     : > "$T/tree"; printf 'cloud-sessions 1\n' > "$T/format"; fi_blob FORMAT "$T/format"
   fi
+  # The data key must match the one this backup was written with.
+  if grep -q '^K/' "$T/tree"; then
+    grep -qx "K/$KC" "$T/tree" || { warn "this machine's data key does not match the backup; syncing stopped (re-run setup)"; echo "key mismatch" > "$CSH/sync-error"; return 1; }
+  else
+    fi_empty "K/$KC"
+  fi
+  if [ $full = 1 ] || [ -e "$CSH/ws-dirty" ]; then rm -f "$CSH/ws-dirty"; ws_scan; fi
   list_candidates $full > "$T/cand"
   dup_scan > "$T/dups"
-  LC_ALL=C awk -v CR="$CR/" "$PLAN_AWK" "$T/tree" "$T/dups" "$T/cand" > "$T/plan" || return 1
-  local kind a b c d e f2
-  while IFS=$'\t' read -r kind a b c d e f2; do
+  [ -f "$CSH/badpaths" ] || : > "$CSH/badpaths"
+  CS_CRP="$CR/" CS_WSP="$CSH/ws/" CS_MID="$MID" LC_ALL=C awk "$PLAN_AWK" "$T/tree" "$T/dups" "$CSH/badpaths" "$T/cand" > "$T/plan" || return 1
+  if [ ! -s "$T/tree" ] && ! grep -q '^L' "$T/plan" && grep -q '/projects/' "$T/cand"; then
+    warn "found session files under $CR but none matched; nothing would be backed up"
+    return 1
+  fi
+  # Content names for all whole-file candidates: one openssl call per root.
+  awk -F'\t' '$1 == "W" && $6 == "c" { print $7 }' "$T/plan" > "$T/wc.list"
+  awk -F'\t' '$1 == "W" && $6 == "w" { print $7 }' "$T/plan" > "$T/ww.list"
+  { hash_names "$CR" "$T/wc.list" | sed 's/^/c\t/'; hash_names "$CSH/ws" "$T/ww.list" | sed 's/^/w\t/'; } > "$T/names"
+  local kind a b c d e f2 g2 h2 hb_s=$SECONDS
+  # X: skipped names; W: join with names, drop unchanged files.
+  awk -F'\t' 'FILENAME == ARGV[1] { H[$1 SUBSEP $2] = $3; next }
+    $1 == "W" { h = H[$6 SUBSEP $7]; if (h == "" || h == $5) next; print "W\t" $2 "\t" $3 "\t" $4 "\t" h; next }
+    { print }' "$T/names" "$T/plan" > "$T/plan2"
+  while IFS=$'\t' read -r kind a b c d e f2 g2; do
+    if [ $((SECONDS - hb_s)) -ge 20 ]; then lock_owned || return 1; hb_s=$SECONDS; fi
     case $kind in
       P) fi_empty "s/$a/p/$b" ;;
-      L) sync_log "$a" "$b" "$c" "$d" "$e" "$f2" || return 1 ;;
+      L) sync_log "$a" "$b" "$c" "$d" "$e" "$f2" "$g2" || return 1 ;;
       W) sync_whole "$a" "$b" "$c" "$d" || return 1 ;;
+      X) grep -qxF "$a" "$CSH/skipped" 2>/dev/null || { printf '%s\n' "$a" >> "$CSH/skipped"; warn "skipped (name git cannot store): $a"; } ;;
     esac
-  done < "$T/plan"
+  done < "$T/plan2"
   commit_fi || return 1
+  lock_owned || return 1
   mv -f "$T/stamp.new" "$CSH/stamp"
   [ $full = 1 ] && { rm -f "$CSH/reconcile"; tick; printf '%s\n' "$NOW" > "$CSH/last-reconcile"; }
+  rm -f "$CSH/sync-error"
   return 0
 }
 
 push_now() {
   local rc pid waited=0
-  GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never SSH_ASKPASS= \
-    g -c core.askPass= push --quiet origin "$REF:$REF" > "$T/push.err" 2>&1 &
+  ( export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never SSH_ASKPASS=
+    exec git --git-dir="$GD" -c core.askPass= push --quiet origin "$REF:$REF" ) > "$T/push.err" 2>&1 &
   pid=$!
   while kill -0 $pid 2>/dev/null; do
     sleep 1; waited=$((waited + 1))
-    [ $((waited % 15)) -eq 0 ] && hb_write
     if [ $waited -ge 1800 ]; then kill $pid 2>/dev/null; break; fi
   done
   wait $pid; rc=$?
@@ -417,20 +632,29 @@ has_unpushed() {
   [ "$a" != "$b" ]
 }
 
+clean_stale_tmp() {
+  local d pid
+  for d in "$CSH"/tmp.*; do
+    [ -d "$d" ] || continue
+    pid=${d##*.}
+    kill -0 "$pid" 2>/dev/null || rm -rf "$d"
+  done
+}
+
 cmd_worker() {
   load_config || exit 0
-  claude_root_from_config
   [ -e "$CSH/hold" ] && exit 0
   lock_take || exit 0
-  trap 'lock_release' EXIT
+  trap cleanup EXIT
+  clean_stale_tmp
   derive_keys || { warn "data key missing: run /cloud-sessions:setup"; exit 0; }
-  local pending=1 first=0 last_change=0 last_scan=0 last_active backoff=0 retry_at=0
+  local pending=1 first last_change last_scan=0 last_active backoff=0 retry_at=0
   UNPUSHED=0; has_unpushed && UNPUSHED=1
   tick; first=$NOW; last_change=$NOW; last_active=$NOW
   log "worker start (pid $$)"
   while :; do
-    lock_owned || { log "lost lock, exiting"; trap - EXIT; exit 0; }
-    hb_write; tick
+    lock_owned || { log "lost lock, exiting"; exit 0; }
+    tick
     if [ -e "$CSH/dirty" ]; then
       rm -f "$CSH/dirty"
       [ $pending = 0 ] && first=$NOW
@@ -439,15 +663,19 @@ cmd_worker() {
     # Safety net: catch changes that arrived without a hook (long turns, crashes).
     if [ $pending = 0 ] && [ $((NOW - last_scan)) -ge 20 ]; then
       last_scan=$NOW
-      if [ -f "$CSH/stamp" ] && [ -n "$(find "$CR/projects" -newer "$CSH/stamp" -type f -print 2>/dev/null | head -1)" ]; then
+      if [ -f "$CSH/stamp" ] && [ -n "$(find -H "$CR/projects" -newer "$CSH/stamp" -type f -print 2>/dev/null | head -1)" ]; then
         pending=1; first=$NOW; last_change=$NOW; last_active=$NOW
       fi
     fi
     if [ -e "$CSH/paused" ]; then pending=0
     elif { [ $pending = 1 ] || [ $UNPUSHED = 1 ]; } && [ $NOW -ge $retry_at ] &&
-       { [ $((NOW - last_change)) -ge $QUIET_S ] || [ $((NOW - first)) -ge $MAXWAIT_S ] || [ -e "$CSH/flush" ] || [ $pending = 0 ]; }; then
+       { [ $((NOW - last_change)) -ge $QUIET_S ] || [ $((NOW - first)) -ge $MAXWAIT_S ] || [ -e "$CSH/flush" ] || [ -e "$CSH/yield" ] || [ $pending = 0 ]; }; then
       if [ $pending = 1 ]; then
-        if sync_once; then pending=0; else log "sync cycle failed"; retry_at=$((NOW + 30)); fi
+        if sync_once; then pending=0
+        else
+          log "sync cycle failed"; retry_at=$((NOW + 30))
+          [ -e "$CSH/sync-error" ] || echo "sync failed, see $CSH/log" > "$CSH/sync-error"
+        fi
       fi
       if [ $pending = 0 ] && [ $UNPUSHED = 1 ]; then
         if push_now; then backoff=0; retry_at=0
@@ -458,18 +686,20 @@ cmd_worker() {
       fi
       tick; last_active=$NOW
     fi
+    # A foreground command (sync --wait, restore) asked for the lock.
+    if [ -e "$CSH/yield" ] && { [ $pending = 0 ] || [ $NOW -lt $retry_at ]; }; then
+      log "worker yields lock"; exit 0
+    fi
     if [ $pending = 0 ] && [ $UNPUSHED = 0 ] && [ $((NOW - last_active)) -ge $IDLE_S ]; then
-      rm -rf "$CSH/lock"; trap - EXIT
+      lock_release
       # Lost-wakeup guard: a hook may have fired while we were exiting.
-      if [ -e "$CSH/dirty" ] && lock_take; then trap 'lock_release' EXIT; continue; fi
+      if [ -e "$CSH/dirty" ] && lock_take; then continue; fi
       log "worker idle exit"
       exit 0
     fi
     sleep 5
   done
 }
-
-claude_root_from_config() { [ -n "${CR:-}" ] || claude_root; }
 
 install_stable() {
   local src=${BASH_SOURCE[0]} dst=$CSH/bin/cloud-sessions
@@ -489,7 +719,23 @@ kick() {
   return 0
 }
 
-json_escape() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '%s' "$s"; }
+# SessionStart stdin: remember this project's launch folder (for the workspace
+# manifest and for restore).
+record_origin() {
+  local payload= re cwd= tp= enc old=
+  IFS= read -r -d '' payload
+  re='"cwd"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
+  [[ $payload =~ $re ]] && cwd=${BASH_REMATCH[1]}
+  re='"transcript_path"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
+  [[ $payload =~ $re ]] && tp=${BASH_REMATCH[1]}
+  [ -n "$cwd" ] && [ -n "$tp" ] || return 0
+  cwd=${cwd//\\\\/\\}; tp=${tp//\\\\/\\}; tp=${tp//\\//}
+  enc=${tp%/*}; enc=${enc##*/}
+  [ -n "$enc" ] || return 0
+  mkdir -p "$CSH/origins"
+  IFS= read -r old 2>/dev/null < "$CSH/origins/$enc"
+  if [ "$old" != "$cwd" ]; then printf '%s\n' "$cwd" > "$CSH/origins/$enc"; : > "$CSH/ws-dirty"; fi
+}
 
 cmd_hook() {
   local ev=${1:-turn}
@@ -497,11 +743,13 @@ cmd_hook() {
   case $ev in
     start)
       local last=0 msg=
+      record_origin
       tick; IFS= read -r last 2>/dev/null < "$CSH/last-reconcile"
       [ $((NOW - ${last:-0})) -ge 86400 ] && : > "$CSH/reconcile"
       : > "$CSH/dirty"
       kick
       [ -e "$CSH/hold" ] && msg="cloud-sessions: an existing backup was found. Run /cloud-sessions:restore to bring it to this machine (syncing is on hold until then)."
+      [ -s "$CSH/sync-error" ] && msg="${msg:+$msg }cloud-sessions: last sync failed ($(head -c 200 "$CSH/sync-error")). Run /cloud-sessions:status."
       if [ -s "$CSH/warn" ]; then
         msg="${msg:+$msg }cloud-sessions: $(tail -n 5 "$CSH/warn" | tr '\n' ';' | sed 's/;$//')"
         mv -f "$CSH/warn" "$CSH/warn.shown"
@@ -514,68 +762,118 @@ cmd_hook() {
   exit 0
 }
 
-# ---------------------------------------------------------------- commands
+# ---------------------------------------------------------------- setup
 
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1"; }
 
 gh_git() { git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
 
+gh_slug() {  # gh_slug url -> owner/name for github.com URLs, else empty
+  local u=$1
+  case $u in
+    git@github.com:*) u=${u#git@github.com:} ;;
+    ssh://git@github.com/*) u=${u#ssh://git@github.com/} ;;
+    https://github.com/*) u=${u#https://github.com/} ;;
+    *) return 0 ;;
+  esac
+  printf '%s' "${u%.git}"
+}
+
 cmd_setup() {
-  local repo= vault= remote= vremote= use_gh=1 yes=0
+  local repo= vault= remote= vremote= use_gh=1 yes=0 newkey=0
   while [ $# -gt 0 ]; do
     case $1 in
       --repo) repo=$2; shift ;; --vault) vault=$2; shift ;;
       --remote) remote=$2; shift ;; --vault-remote) vremote=$2; shift ;;
-      --no-gh) use_gh=0 ;; --yes|-y) yes=1 ;;
+      --no-gh) use_gh=0 ;; --yes|-y) yes=1 ;; --new-key) newkey=1 ;;
       *) die "unknown option: $1" ;;
     esac; shift
   done
   need git; need openssl; need gzip
   mkdir -p "$CSH" && chmod 700 "$CSH"
   claude_root; user_home
+  mkdir -p "$T"; trap cleanup EXIT
   local user=
   if [ $use_gh = 1 ]; then
     need gh
     user=$(gh api user --jq .login 2>/dev/null) || die "gh is not logged in. Run: gh auth login"
+    [ -n "$remote" ] && [ -z "$repo" ] && repo=$(gh_slug "$remote")
+    [ -n "$vremote" ] && [ -z "$vault" ] && vault=$(gh_slug "$vremote")
     repo=${repo:-$user/claude-sessions-data}; vault=${vault:-$user/claude-sessions-vault}
-    local r
+    local r vis
     for r in "$repo" "$vault"; do
-      local vis; vis=$(gh repo view "$r" --json visibility --jq .visibility 2>/dev/null)
+      vis=$(gh repo view "$r" --json visibility --jq .visibility 2>/dev/null)
       if [ -z "$vis" ]; then
         say "Creating private repo $r ..."
-        gh repo create "$r" --private --description "cloud-sessions encrypted backup (do not make public)" >/dev/null || die "could not create $r"
+        gh repo create "$r" --private --description "cloud-sessions encrypted backup (keep PRIVATE)" >/dev/null || die "could not create $r"
       elif [ "$vis" != PRIVATE ]; then
         die "$r is $vis. cloud-sessions only works with a PRIVATE repo."
       fi
     done
     local tfa; tfa=$(gh api user --jq .two_factor_authentication 2>/dev/null)
-    [ "$tfa" = true ] || say "WARNING: could not confirm two-factor authentication on GitHub account $user. Your GitHub login unlocks this backup, so turn 2FA on: https://github.com/settings/security"
+    [ "$tfa" = true ] || say "NOTE: could not confirm two-factor authentication on GitHub account $user. Your GitHub login unlocks this backup, so make sure 2FA is on: https://github.com/settings/security"
     remote=${remote:-git@github.com:$repo.git}
     vremote=${vremote:-https://github.com/$vault.git}
+  else
+    [ -n "$remote" ] && [ -n "$vremote" ] || die "need --remote and --vault-remote (or gh)"
+    [ $yes = 1 ] || die "without gh, setup cannot check that the repos are private. Re-run with --yes if you are sure they are."
   fi
-  [ -n "$remote" ] && [ -n "$vremote" ] || die "need --remote and --vault-remote (or gh)"
 
   # Machine id
   local mid=
   [ -f "$CSH/config" ] && mid=$(sed -n 's/^mid=//p' "$CSH/config")
   if [ -z "$mid" ]; then
     local hn; hn=$(hostname 2>/dev/null | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | cut -c1-24)
-    mid="${hn:-machine}-$(openssl rand -hex 4)"
+    mid="${hn:-machine}-$(openssl rand -hex 4 | tr -d "$CRCHAR")"
   fi
+  MID=$mid; REF=refs/heads/m/$MID
 
-  # Data key from the vault (or create it)
+  # Local bare repo and transport
+  [ -d "$GD" ] || git init -q --bare "$GD" || die "git init failed"
+  g config core.autocrlf false; g config gc.auto 0; g config core.quotePath false
+  g remote remove origin 2>/dev/null; g remote add origin "$remote"
+  case $remote in
+    git@github.com:*|ssh://git@github.com/*)
+      [ -f "$CSH/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C "cloud-sessions-$mid" -f "$CSH/id_ed25519" || die "ssh-keygen failed"
+      if [ $use_gh = 1 ]; then
+        local pub; pub=$(cut -d' ' -f2 "$CSH/id_ed25519.pub")
+        if ! gh repo deploy-key list -R "$repo" --json key --jq '.[].key' 2>/dev/null | grep -qF "$pub"; then
+          gh repo deploy-key add "$CSH/id_ed25519.pub" -R "$repo" --allow-write --title "cloud-sessions $mid" >/dev/null || die "could not add the deploy key to $repo"
+        fi
+        gh api meta --jq '.ssh_keys[]' 2>/dev/null | sed 's/^/github.com /' > "$CSH/known_hosts"
+      fi
+      [ -s "$CSH/known_hosts" ] || die "could not get GitHub's SSH host keys (gh api meta)"
+      g config core.sshCommand "ssh -i '$CSH/id_ed25519' -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile='$CSH/known_hosts' -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+      ;;
+  esac
+  local refs
+  refs=$(GIT_TERMINAL_PROMPT=0 g ls-remote origin 'refs/heads/m/*' 2>"$T/lsr.err") || die "cannot reach the data repo $remote: $(head -c 300 "$T/lsr.err")"
+
+  # Data key: the vault is the source of truth. Never overwrite a key.
   rm -rf "$CSH/vault.tmp"
   local G=git; [ $use_gh = 1 ] && G=gh_git
-  $G -c core.autocrlf=false clone -q -c core.autocrlf=false "$vremote" "$CSH/vault.tmp" 2>/dev/null || die "cannot clone vault repo $vremote"
+  $G -c core.autocrlf=false clone -q -c core.autocrlf=false "$vremote" "$CSH/vault.tmp" 2>/dev/null || die "cannot clone the vault repo $vremote"
   if git -C "$CSH/vault.tmp" rev-parse -q --verify origin/main >/dev/null 2>&1; then
     git -C "$CSH/vault.tmp" -c core.autocrlf=false checkout -q -B main origin/main 2>/dev/null
-    [ -s "$CSH/vault.tmp/data-key" ] || die "vault repo $vremote has history but no data-key; refusing to create a new key"
+    [ -s "$CSH/vault.tmp/data-key" ] || die "the vault repo has history but no data-key; refusing to create a new key"
   fi
+  local local_ok=0; derive_keys && local_ok=1
   if [ -s "$CSH/vault.tmp/data-key" ]; then
-    tr -d "$CRCHAR" < "$CSH/vault.tmp/data-key" > "$CSH/dk"
-    say "Found existing data key in the vault."
+    local vk lk=; vk=$(tr -d "$CRCHAR" < "$CSH/vault.tmp/data-key")
+    [ $local_ok = 1 ] && lk=$(tr -d "$CRCHAR" < "$CSH/dk")
+    [ $local_ok = 1 ] && [ "$lk" != "$vk" ] && die "this machine's data key differs from the vault's key. Refusing to continue; move $CSH/dk aside if the vault is right."
+    printf '%s\n' "$vk" > "$CSH/dk"
+    say "Using the data key from the vault."
   else
-    openssl rand -hex 32 | tr -d "$CRCHAR" > "$CSH/vault.tmp/data-key"
+    if [ $local_ok = 1 ]; then
+      say "The vault is empty: storing this machine's existing data key in it."
+    elif [ -n "$refs" ] && [ $newkey = 0 ]; then
+      die "the data repo already holds a backup, but the vault has no key. Restore the vault's data-key, or pass --new-key to start a fresh backup (the old one stays unreadable)."
+    else
+      openssl rand -hex 32 | tr -d "$CRCHAR" > "$CSH/dk"
+      say "Created a new data key."
+    fi
+    cp "$CSH/dk" "$CSH/vault.tmp/data-key"
     cat > "$CSH/vault.tmp/README.md" <<'EOF'
 # cloud-sessions vault
 
@@ -583,46 +881,30 @@ cmd_setup() {
 Anyone who can read this file and the data repo can read your Claude Code sessions.
 EOF
     ( cd "$CSH/vault.tmp" && git add -A && git -c user.name=cloud-sessions -c user.email=cloud-sessions@localhost commit -qm "cloud-sessions data key" ) || die "vault commit failed"
-    ( cd "$CSH/vault.tmp" && $G push -q origin HEAD:refs/heads/main ) 2>/dev/null || die "could not push data key to vault $vremote"
-    cp "$CSH/vault.tmp/data-key" "$CSH/dk"
-    say "Created a new data key and stored it in the vault repo."
+    ( cd "$CSH/vault.tmp" && $G push -q origin HEAD:refs/heads/main ) 2>/dev/null || die "could not push the data key to the vault $vremote"
+    say "Stored the data key in the vault repo."
   fi
   chmod 600 "$CSH/dk"; rm -rf "$CSH/vault.tmp"
   derive_keys || die "data key is invalid"
 
-  # Local bare repo
-  [ -d "$GD" ] || git init -q --bare "$GD" || die "git init failed"
-  g config core.autocrlf false; g config gc.auto 0; g config core.quotePath false
-  g remote remove origin 2>/dev/null; g remote add origin "$remote"
-
-  case $remote in
-    git@github.com:*)
-      if [ ! -f "$CSH/id_ed25519" ]; then
-        ssh-keygen -q -t ed25519 -N '' -C "cloud-sessions-$mid" -f "$CSH/id_ed25519" || die "ssh-keygen failed"
-        [ $use_gh = 1 ] && { gh repo deploy-key add "$CSH/id_ed25519.pub" -R "$repo" --allow-write --title "cloud-sessions $mid" >/dev/null || die "could not add deploy key"; }
-      fi
-      [ $use_gh = 1 ] && gh api meta --jq '.ssh_keys[]' 2>/dev/null | sed 's/^/github.com /' > "$CSH/known_hosts"
-      g config core.sshCommand "ssh -i '$CSH/id_ed25519' -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile='$CSH/known_hosts' -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
-      ;;
-  esac
-
-  : > "$CSH/config"
+  : > "$CSH/config.new"; mv -f "$CSH/config.new" "$CSH/config"
   set_config repo "$repo"; set_config vault "$vault"
   set_config remote "$remote"; set_config vault_remote "$vremote"
   set_config mid "$mid"; set_config root "$CR"
   install_stable
 
-  local others
-  others=$(GIT_TERMINAL_PROMPT=0 g ls-remote origin 'refs/heads/m/*' 2>/dev/null | grep -v "refs/heads/m/$mid\$" | wc -l)
-  if [ "$others" -gt 0 ]; then
+  local others; others=$(printf '%s\n' "$refs" | grep -c "refs/heads/m/" ); others=${others:-0}
+  if printf '%s\n' "$refs" | grep -q "refs/heads/m/$mid\$"; then others=$((others - 1)); fi
+  if [ "$others" -gt 0 ] && ! g rev-parse -q --verify "$REF^0" >/dev/null 2>&1; then
     : > "$CSH/hold"
     say "An existing backup was found ($others machine branch(es))."
     say "Syncing is on hold until you restore: run /cloud-sessions:restore (or 'cloud-sessions restore')."
     return 0
   fi
+  seed_origins
   : > "$CSH/reconcile"
   say "Machine id: $mid"
-  say "Uploading the first backup of $CR ..."
+  say "Uploading the backup of $CR ..."
   cmd_sync --wait
 }
 
@@ -631,17 +913,12 @@ cmd_sync() {
   [ -e "$CSH/hold" ] && die "on hold: run restore first (or 'cloud-sessions resume' to sync without restoring)"
   derive_keys || die "data key missing"
   if [ "${1:-}" != --wait ]; then : > "$CSH/flush"; : > "$CSH/dirty"; kick; say "sync requested"; return 0; fi
-  local tries=0
-  while ! lock_take; do
-    tries=$((tries + 1)); [ $tries -gt 120 ] && die "another sync is still running"
-    : > "$CSH/flush"; : > "$CSH/dirty"; sleep 1
-  done
-  trap 'lock_release' EXIT
+  trap cleanup EXIT
+  lock_wait || die "another sync is still running"
   UNPUSHED=0
-  sync_once || { lock_release; die "sync failed (see $CSH/log)"; }
+  sync_once || die "sync failed: $(cat "$CSH/sync-error" 2>/dev/null)$(tail -n 3 "$CSH/log" 2>/dev/null | tr '\n' ' ')"
   has_unpushed && UNPUSHED=1
-  if [ $UNPUSHED = 1 ]; then push_now || { lock_release; die "push failed: $(sed -n 's/^last_error=//p' "$CSH/status")"; }; fi
-  lock_release; trap - EXIT
+  if [ $UNPUSHED = 1 ]; then push_now || die "push failed: $(sed -n 's/^last_error=//p' "$CSH/status")"; fi
   say "Backed up. $(g rev-list --count "$REF" 2>/dev/null) commits on m/$MID, all pushed."
 }
 
@@ -653,6 +930,7 @@ cmd_status() {
   say "claude dir: $CR"
   local st=; [ -e "$CSH/paused" ] && st=" (PAUSED)"; [ -e "$CSH/hold" ] && st=" (ON HOLD: restore first)"
   if lock_alive; then say "worker:     running$st"; else say "worker:     idle$st"; fi
+  [ -s "$CSH/sync-error" ] && say "SYNC ERROR: $(cat "$CSH/sync-error")"
   if [ -f "$CSH/status" ]; then
     local lp ok er; lp=$(sed -n 's/^last_push=//p' "$CSH/status"); ok=$(sed -n 's/^last_push_ok=//p' "$CSH/status")
     tick
@@ -664,18 +942,21 @@ cmd_status() {
     local un; un=$(g rev-list --count "$REF" --not refs/cs/pushed 2>/dev/null || g rev-list --count "$REF")
     say "commits:    $(g rev-list --count "$REF") (unpushed: $un)"
     say "sessions:   $(g ls-tree -d --name-only "$REF" s/ 2>/dev/null | wc -l | tr -d ' ') backed up"
+    say "workspaces: $(ls "$CSH/ws" 2>/dev/null | wc -l | tr -d ' ') project folders, $(cat "$CSH"/ws/*.txt 2>/dev/null | grep -c '^repo') git repos recorded"
     say "local repo: $(du -sh "$GD" 2>/dev/null | cut -f1)"
   fi
+  [ -s "$CSH/skipped" ] && say "skipped:    $(wc -l < "$CSH/skipped" | tr -d ' ') file(s) git cannot store (see $CSH/skipped)"
   [ -s "$CSH/warn" ] && { say "warnings:"; sed 's/^/  /' "$CSH/warn" | tail -n 10; }
   return 0
 }
 
-# Decrypts and joins a log stream from tree listing lines "sha<TAB>path".
+# Decrypts and joins a log stream from a listing of "sha<TAB>path" lines.
 # assemble_stream listfile logical out
 assemble_stream() {
   local list=$1 L=$2 out=$3 sha path leaf pos=0 s e
   : > "$out"
-  grep -F "	$L/" "$list" | awk -F'\t' -v L="$L/" 'substr($2, 1, length(L)) == L && substr($2, length(L) + 1) ~ /^[0-9]+-[0-9]+$/' | sort -t'	' -k2 > "$T/as.list"
+  CS_L="$L/" awk -F'\t' 'BEGIN { L = ENVIRON["CS_L"] } substr($2, 1, length(L)) == L { r = substr($2, length(L) + 1); if (r ~ /^[0-9]+-[0-9]+$/ && length(r) == 25) print }' "$list" |
+    sort -t "$(printf '\t')" -k2 > "$T/as.list"
   while IFS=$'\t' read -r sha path; do
     leaf=${path##*/}; s=$((10#${leaf%-*})); e=$((10#${leaf#*-}))
     [ $s -eq $pos ] || { echo "gap in $L at $pos" >&2; return 1; }
@@ -686,35 +967,8 @@ assemble_stream() {
   local got; got=$(wc -c < "$out"); [ $((got + 0)) -eq $pos ] || { echo "size mismatch in $L" >&2; return 1; }
 }
 
-cmd_verify() {
-  load_config || die "not set up"; derive_keys || die "data key missing"
-  rm -rf "$T"; mkdir -p "$T"
-  g ls-tree -r "$REF" | sed 's/^[0-9]* blob //' | awk '{ i = index($0, " "); if (!i) i = index($0, "\t"); print }' | sed 's/ /\t/' > "$T/vt" 2>/dev/null
-  [ -s "$T/vt" ] || die "nothing backed up yet"
-  local bad=0 ok=0 logical L
-  if cut -f2 "$T/vt" | grep -Eq '(^|/)(\.credentials\.json|\.claude\.json|[^/]*\.local\.json|\.env[^/]*|[^/]*\.pem|[^/]*\.key)(/|$)'; then
-    say "NEVER-SYNC VIOLATION: secret-looking path in the repo tree"; bad=$((bad + 1))
-  fi
-  g ls-tree -r --name-only "$REF" > "$T/tree"
-  list_candidates 1 > "$T/cand"; dup_scan > "$T/dups"
-  LC_ALL=C awk -v CR="$CR/" "$PLAN_AWK" "$T/tree" "$T/dups" "$T/cand" > "$T/plan"
-  # Logs whose size equals the synced end produce no plan line; verify every log in the tree.
-  for L in $(cut -f2 "$T/vt" | grep -E '/[0-9]{12}-[0-9]{12}$' | sed 's#/[^/]*$##' | grep -v '\.g[0-9]*$' | sort -u); do
-    local local_f
-    local_f=$(logical_to_local "$L") || continue
-    [ -f "$local_f" ] || { say "only in backup (not on this machine): $L"; continue; }
-    if ! assemble_stream "$T/vt" "$L" "$T/v.out"; then say "BROKEN: $L"; bad=$((bad + 1)); continue; fi
-    local end; end=$(wc -c < "$T/v.out")
-    if head -c $((end + 0)) "$local_f" | cmp -s - "$T/v.out"; then ok=$((ok + 1)); else say "MISMATCH: $L"; bad=$((bad + 1)); fi
-  done
-  local rl; rl=$(GIT_TERMINAL_PROMPT=0 g ls-remote origin "$REF" 2>/dev/null | cut -f1)
-  if [ "$rl" = "$(g rev-parse -q --verify "$REF")" ]; then say "remote:   up to date"; else say "remote:   behind local (unpushed commits)"; fi
-  say "verified: $ok streams byte-identical, $bad problems"
-  [ $bad -eq 0 ]
-}
-
-logical_to_local() {  # map s/<sid>/t and s/<sid>/d/<rest> back to a local file (via glob)
-  local L=$1 sk sid rest f pkey=
+logical_to_local() {  # map s/<sid>/t and s/<sid>/d/<rest> back to a local file
+  local L=$1 sk sid rest= f pkey=
   case $L in
     s/*/t) sk=${L#s/}; sk=${sk%/t} ;;
     s/*/d/*) sk=${L#s/}; sk=${sk%%/*}; rest=${L#s/$sk/d/} ;;
@@ -723,18 +977,45 @@ logical_to_local() {  # map s/<sid>/t and s/<sid>/d/<rest> back to a local file 
   sid=${sk%%@*}; [ "$sk" != "$sid" ] && pkey=${sk#*@}
   for f in "$CR"/projects/${pkey:-*}/"$sid".jsonl; do
     [ -e "$f" ] || continue
-    if [ -n "${rest:-}" ]; then printf '%s\n' "${f%.jsonl}/$rest"; else printf '%s\n' "$f"; fi
+    if [ -n "$rest" ]; then printf '%s\n' "${f%.jsonl}/$rest"; else printf '%s\n' "$f"; fi
     return 0
   done
   return 1
 }
 
+cmd_verify() {
+  load_config || die "not set up"; derive_keys || die "data key missing"
+  trap cleanup EXIT
+  mkdir -p "$T"
+  g rev-parse -q --verify "$REF^0" >/dev/null 2>&1 || die "nothing backed up yet"
+  tree_shas "$REF" > "$T/vt"
+  local bad=0 ok=0 L lf end
+  if cut -f2 "$T/vt" | grep -Eq '(^|/)(\.credentials\.json|\.claude\.json|[^/]*\.local\.json|\.env[^/]*|[^/]*\.pem|[^/]*\.key)(/|$)'; then
+    say "NEVER-SYNC VIOLATION: secret-looking path in the repo tree"; bad=$((bad + 1))
+  fi
+  if grep -q '	K/' "$T/vt" && ! grep -q "	K/$KC\$" "$T/vt"; then say "KEY MISMATCH: this machine's key is not the backup's key"; bad=$((bad + 1)); fi
+  cut -f2 "$T/vt" | grep -E '/[0-9]{12}-[0-9]{12}$' | sed 's#/[^/]*$##' | grep -v '\.g[0-9]*$' | sort -u > "$T/vlogs"
+  while IFS= read -r L; do
+    lf=$(logical_to_local "$L") || continue
+    [ -f "$lf" ] || { say "only in backup (not on this machine): $L"; continue; }
+    if ! assemble_stream "$T/vt" "$L" "$T/v.out"; then say "BROKEN: $L"; bad=$((bad + 1)); continue; fi
+    end=$(wc -c < "$T/v.out")
+    if head -c $((end + 0)) "$lf" | cmp -s - "$T/v.out"; then ok=$((ok + 1)); else say "MISMATCH: $L"; bad=$((bad + 1)); fi
+  done < "$T/vlogs"
+  local rl; rl=$(GIT_TERMINAL_PROMPT=0 g ls-remote origin "$REF" 2>/dev/null | cut -f1)
+  if [ "$rl" = "$(g rev-parse -q --verify "$REF")" ]; then say "remote:   up to date"; else say "remote:   behind local (unpushed commits)"; fi
+  say "verified: $ok streams byte-identical, $bad problems"
+  [ $bad -eq 0 ]
+}
+
 # ---------------------------------------------------------------- restore
 
-encode_dir() { printf '%s' "$1" | LC_ALL=C sed 's/[^A-Za-z0-9]/-/g'; }
-
-native_path() {
-  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+# Claude Code's project folder name: every UTF-16 code unit outside [A-Za-z0-9]
+# becomes '-' (so a 4-byte UTF-8 character becomes '--').
+encode_dir() {
+  local c b2 b3 b4
+  c=$(printf '[\200-\277]'); b2=$(printf '[\300-\337]')$c; b3=$(printf '[\340-\357]')$c$c; b4=$(printf '[\360-\367]')$c$c$c
+  printf '%s' "$1" | LC_ALL=C sed -e "s/$b4/--/g" -e "s/$b3/-/g" -e "s/$b2/-/g" -e 's/[^A-Za-z0-9-]/-/g'
 }
 
 # map_cwd old_cwd -> NEWP (posix path on this machine) and RULE
@@ -756,194 +1037,304 @@ map_cwd() {
 }
 
 # Builds the union of all machine branches into $T/union ("sha<TAB>path").
+# Logs: the tip with the longest stream wins (ties: newest tip).
+# Whole files: the newest write time (leaf =<hash>-<epoch>) wins.
 build_union() {
   : > "$T/ul"
   local ref i=0
-  for ref in $(g for-each-ref --sort=-committerdate --format='%(refname)' refs/remotes/o/ "refs/heads/m/"); do
+  while IFS= read -r ref; do
     i=$((i + 1))
-    g ls-tree -r "$ref" | sed "s/^[0-9]* blob /$i	/" | sed 's/ /	/' >> "$T/ul"
-  done
+    tree_shas "$ref" | sed "s/^/$i	/" >> "$T/ul"
+  done < <(g for-each-ref --sort=-committerdate --format='%(refname)' refs/remotes/o/ refs/heads/m/)
   [ $i -gt 0 ] || return 1
-  # Logs: the tip with the longest stream wins; whole files: newest tip wins.
   LC_ALL=C awk -F'\t' '
     function leafdir(path,   n, a) { n = split(path, a, "/"); LEAF = a[n]; DIR = substr(path, 1, length(path) - length(LEAF) - 1) }
-    { tip = $1; sha = $2; path = $3; leafdir(path)
-      if (LEAF ~ /^[0-9]+-[0-9]+$/ && length(LEAF) == 25) { e = substr(LEAF, 14) + 0; LOG[DIR] = 1
-        if (!((DIR SUBSEP tip) in E) || e > E[DIR, tip]) E[DIR, tip] = e }
-      ROWS[++n] = tip "\t" sha "\t" path "\t" DIR "\t" LEAF; if (!(DIR in FIRST)) FIRST[DIR] = tip }
+    { tip = $1 + 0; path = $3; leafdir(path)
+      if (LEAF ~ /^[0-9]+-[0-9]+$/ && length(LEAF) == 25) {
+        e = substr(LEAF, 14) + 0; k = DIR SUBSEP tip
+        if (!(k in E) || e > E[k]) E[k] = e
+        c = E[k]
+        if (!(DIR in BT) || c > BE[DIR] || (c == BE[DIR] && tip < BT[DIR])) { BE[DIR] = c; BT[DIR] = tip }
+      } else if (LEAF ~ /^=/) {
+        ep = LEAF; if (ep ~ /-[0-9]+$/) { sub(/^.*-/, "", ep); ep += 0 } else ep = 0
+        if (!(DIR in WT) || ep > WE[DIR] || (ep == WE[DIR] && tip < WT[DIR])) { WE[DIR] = ep; WT[DIR] = tip }
+      }
+      n++; UT[n] = tip; US[n] = $2; UP[n] = path; UD[n] = DIR }
     END {
-      for (d in LOG) { best = ""; for (k in E) { split(k, q, SUBSEP); if (q[1] != d) continue
-          if (best == "" || E[k] > E[d, best] || (E[k] == E[d, best] && q[2] + 0 < best + 0)) best = q[2] }
-        WIN[d] = best }
-      for (r = 1; r <= n; r++) { split(ROWS[r], f, "\t"); d = f[4]
-        if (d in WIN) { if (f[1] != WIN[d]) continue }
-        else if (f[5] ~ /^=/) { if (f[1] != FIRST[d]) continue }
-        if (f[3] in DONE) continue; DONE[f[3]] = 1; print f[2] "\t" f[3] } }' "$T/ul" > "$T/union"
-}
-
-cmd_restore() {
-  local mode=plan maps=' '
-  while [ $# -gt 0 ]; do
-    case $1 in
-      --plan) mode=plan ;; --apply) mode=apply ;;
-      --map) maps="$maps$2 "; shift ;;
-      *) die "unknown option: $1" ;;
-    esac; shift
-  done
-  load_config || die "not set up. Run /cloud-sessions:setup first (it fetches your data key from the vault)"
-  derive_keys || die "data key missing"
-  user_home
-  rm -rf "$T"; mkdir -p "$T"
-  GIT_TERMINAL_PROMPT=0 g fetch -q --depth 1 origin '+refs/heads/m/*:refs/remotes/o/*' 2>> "$CSH/log" || die "could not fetch the backup from $C_REMOTE"
-  build_union || die "the backup is empty"
-
-  # Sessions and their original working directory.
-  grep -E '	s/[^/]+/t/[0-9]{12}-[0-9]{12}$' "$T/union" | cut -f2 | sed 's#/t/[^/]*$##; s#^s/##' | sort -u > "$T/sids"
-  : > "$T/projmap"
-  local sk sid pkey first cwd
-  while IFS= read -r sk; do
-    sid=${sk%%@*}
-    pkey=$(grep -E "	s/$sk/p/[^/]+$" "$T/union" | head -1 | sed 's#.*/##')
-    [ -n "$pkey" ] || pkey=unknown
-    grep -q "^$pkey	" "$T/projmap" && continue
-    first=$(grep -E "	s/$sk/t/000000000000-[0-9]{12}$" "$T/union" | head -1)
-    g cat-file blob "${first%%	*}" > "$T/c0" || continue
-    cwd=$(dec_file "$T/c0" "${first##*/}" 2>/dev/null | head -c 65536 | grep -o -m1 '"cwd":"[^"]*"' | sed 's/^"cwd":"//; s/"$//; s/\\\\/\\/g')
-    [ -n "$cwd" ] || cwd="?"
-    local m newp rule
-    m=$(printf '%s' "$maps" | tr ' ' '\n' | grep "^$pkey=" | head -1)
-    if [ -n "$m" ]; then newp=${m#*=}; rule=manual
-    elif [ "$cwd" = "?" ]; then newp=; rule=keep
-    else map_cwd "$cwd"; newp=$NEWP; rule=$RULE
-    fi
-    printf '%s\t%s\t%s\t%s\n' "$pkey" "$cwd" "$newp" "$rule" >> "$T/projmap"
-  done < "$T/sids"
-
-  if [ $mode = plan ]; then
-    say "Restore plan ($(wc -l < "$T/sids" | tr -d ' ') sessions). Projects (old folder -> new folder):"
-    while IFS=$'\t' read -r pkey cwd newp rule; do
-      local n; n=$(grep -cE "	s/[^/]+/p/$pkey$" "$T/union")
-      say "  [$rule] $cwd  ->  ${newp:-(keep folder name $pkey)}   ($n sessions; key $pkey)"
-    done < "$T/projmap"
-    say ""
-    say "Rules: home = same path under your new home folder (exists); fallback = ~/restored/<name> (created);"
-    say "       manual = from --map. Change a row with: --map <key>=<absolute path>"
-    say "Apply with: cloud-sessions restore --apply [--map <key>=<path> ...]"
-    return 0
-  fi
-
-  # Point this machine's branch at the union so nothing is uploaded twice.
-  local base; base=$(g for-each-ref --sort=-committerdate --count=1 --format='%(objectname)' refs/remotes/o/)
-  {
-    tick
-    printf 'commit %s\ncommitter cloud-sessions <cloud-sessions@localhost> %s +0000\ndata 7\nrestore\n' "$REF" "$NOW"
-    local own; own=$(g rev-parse -q --verify "$REF^0" 2>/dev/null)
-    printf 'from %s\n' "${own:-$base}"
-    printf 'deleteall\n'
-    awk -F'\t' '{ print "M 100644 " $1 " " $2 }' "$T/union"
-    printf '\n'
-  } | g fast-import --quiet --force 2>> "$CSH/log" || die "could not build the restore commit"
-
-  local restored=0 skipped=0 forks=0 keepdays=0
-  keepdays=$(sed -n 's/.*"cleanupPeriodDays"[^0-9]*\([0-9]*\).*/\1/p' "$CR/settings.json" 2>/dev/null | head -1)
-  mkdir -p "$CR/projects"
-  while IFS= read -r sk; do
-    sid=${sk%%@*}
-    pkey=$(grep -E "	s/$sk/p/[^/]+$" "$T/union" | head -1 | sed 's#.*/##'); [ -n "$pkey" ] || pkey=unknown
-    local row newp enc
-    row=$(grep "^$pkey	" "$T/projmap" | head -1)
-    newp=$(printf '%s' "$row" | cut -f3)
-    if [ -n "$newp" ]; then
-      mkdir -p "$newp" 2>/dev/null
-      enc=$(encode_dir "$(native_path "$newp")")
-    else enc=$pkey
-    fi
-    printf '%s\t%s\n' "$pkey" "$enc" >> "$T/encmap"
-    mkdir -p "$CR/projects/$enc"
-    assemble_stream "$T/union" "s/$sk/t" "$T/r.jsonl" || { say "could not rebuild session $sid"; continue; }
-    place_file "$T/r.jsonl" "$CR/projects/$enc/$sid.jsonl" "$keepdays"
-    # Subagent logs and other session files
-    local p rest
-    for p in $(grep -E "	s/$sk/d/" "$T/union" | cut -f2 | sed 's#/[^/]*$##' | sort -u); do
-      rest=${p#s/$sk/d/}
-      case $rest in *.g[0-9]*) continue ;; esac
-      mkdir -p "$(dirname "$CR/projects/$enc/$sid/$rest")"
-      if grep -qE "	$p/[0-9]{12}-[0-9]{12}$" "$T/union"; then
-        assemble_stream "$T/union" "$p" "$T/r.sub" && place_file "$T/r.sub" "$CR/projects/$enc/$sid/$rest" "$keepdays"
-      else
-        restore_whole "$p" "$CR/projects/$enc/$sid/$rest"
-      fi
-    done
-  done < "$T/sids"
-
-  # Project memory and home files: only where nothing exists locally.
-  for p in $(grep -E '	(p|h)/' "$T/union" | cut -f2 | sed 's#/[^/]*$##' | sort -u); do
-    case $p in
-      p/*)
-        pkey=${p#p/}; pkey=${pkey%%/*}; rest=${p#p/$pkey/}
-        enc=$(grep "^$pkey	" "$T/encmap" 2>/dev/null | head -1 | cut -f2); enc=${enc:-$pkey}
-        restore_whole "$p" "$CR/projects/$enc/$rest" ;;
-      h/*)
-        rest=${p#h/}
-        if [ "$rest" = settings.json ] && [ -f "$CR/settings.json" ]; then
-          restore_whole "$p" "$CR/settings.json.restored" force
-        else
-          restore_whole "$p" "$CR/$rest"
-        fi ;;
-    esac
-  done
-
-  rm -f "$CSH/hold"; : > "$CSH/reconcile"
-  say "Restored $RESTORED files ($SKIPPED already up to date, $FORKS kept aside as conflicts in $CSH/forks)."
-  [ -f "$CR/settings.json.restored" ] && say "Your old settings were saved as $CR/settings.json.restored. Merge them by hand (paths may differ on this machine)."
-  if [ "${keepdays:-0}" -lt 365 ] 2>/dev/null; then
-    say "NOTE: cleanupPeriodDays is below 365, so restored sessions got today's date to stop Claude Code deleting them."
-    say "      Add \"cleanupPeriodDays\": 3650 to $CR/settings.json."
-  fi
-  push_restore
+      for (r = 1; r <= n; r++) { d = UD[r]
+        if (d in BT) { if (UT[r] != BT[d]) continue }
+        else if (d in WT) { if (UT[r] != WT[d]) continue }
+        if (UP[r] in DONE) continue; DONE[UP[r]] = 1; print US[r] "\t" UP[r] } }' "$T/ul" > "$T/union"
+  [ -s "$T/union" ]
 }
 
 RESTORED=0; SKIPPED=0; FORKS=0
 
-# place_file tmp dest keepdays: never overwrite a longer or different local file.
+# place_file tmp dest keepdays [logical]: never overwrite a longer or different local file.
 place_file() {
-  local tmp=$1 dest=$2 keep=${3:-0}
+  local tmp=$1 dest=$2 keep=${3:-0} L=${4:-}
   if [ -e "$dest" ]; then
     if cmp -s "$tmp" "$dest"; then SKIPPED=$((SKIPPED + 1)); return 0; fi
     local ls rs; ls=$(wc -c < "$dest"); rs=$(wc -c < "$tmp")
     if [ $((ls + 0)) -lt $((rs + 0)) ] && head -c $((ls + 0)) "$tmp" | cmp -s - "$dest"; then :
     elif [ $((rs + 0)) -lt $((ls + 0)) ] && head -c $((rs + 0)) "$dest" | cmp -s - "$tmp"; then SKIPPED=$((SKIPPED + 1)); return 0
     else
-      mkdir -p "$CSH/forks"; cp "$tmp" "$CSH/forks/${dest##*/}.$(date +%Y%m%d%H%M%S)"; FORKS=$((FORKS + 1)); return 0
+      mkdir -p "$CSH/forks"; cp "$tmp" "$CSH/forks/${dest##*/}.$(date +%Y%m%d%H%M%S)"; FORKS=$((FORKS + 1))
+      # The local copy diverged from the backup: keep the backup's stream aside
+      # so this machine's next sync never appends to someone else's bytes.
+      [ -n "$L" ] && printf '%s\n' "$L" >> "$T/forked"
+      return 0
     fi
   fi
+  mkdir -p "$(dirname "$dest")"
   cp "$tmp" "$dest.cs-tmp" && mv -f "$dest.cs-tmp" "$dest" || return 1
   RESTORED=$((RESTORED + 1))
   if [ "${keep:-0}" -ge 365 ] 2>/dev/null; then
     local ts; ts=$(tail -c 65536 "$dest" | grep -o '"timestamp":"[^"]*"' | tail -1 | sed 's/.*:"//; s/"$//')
     ts=$(printf '%s' "$ts" | sed -n 's/^\([0-9]\{4\}\)-\([0-9]\{2\}\)-\([0-9]\{2\}\)T\([0-9]\{2\}\):\([0-9]\{2\}\):\([0-9]\{2\}\).*/\1\2\3\4\5.\6/p')
     [ -n "$ts" ] && TZ=UTC touch -t "$ts" "$dest" 2>/dev/null
+    # Keep well inside the cleanup window.
+    [ -n "$(find "$dest" -mtime +$((keep - 2)) 2>/dev/null)" ] && touch "$dest"
   fi
   return 0
 }
 
 restore_whole() {  # restore_whole logical dest [force]
   local L=$1 dest=$2 line sha leaf
-  line=$(grep -E "	$L/=[0-9a-f]+$" "$T/union" | head -1) || return 0
+  line=$(CS_L="$L/" awk -F'\t' 'BEGIN { L = ENVIRON["CS_L"] } substr($2, 1, length(L)) == L && substr($2, length(L) + 1) ~ /^=[0-9a-f]+(-[0-9]+)?$/ { print; exit }' "$T/union")
   [ -n "$line" ] || return 0
   case ${dest##*/} in .credentials.json|*.local.json|.env*|*.pem|*.key) return 0 ;; esac
   if [ -e "$dest" ] && [ "${3:-}" != force ]; then SKIPPED=$((SKIPPED + 1)); return 0; fi
   sha=${line%%	*}; leaf=${line##*/}
   g cat-file blob "$sha" > "$T/w.chunk" || return 1
-  mkdir -p "$(dirname "$dest")"
   dec_file "$T/w.chunk" "$leaf" > "$T/w.out" || { say "could not decrypt $L"; return 1; }
   if [ -e "$dest" ] && cmp -s "$T/w.out" "$dest"; then SKIPPED=$((SKIPPED + 1)); return 0; fi
+  mkdir -p "$(dirname "$dest")"
   mv -f "$T/w.out" "$dest"; RESTORED=$((RESTORED + 1))
 }
 
-push_restore() {
+decrypt_whole_to() {  # decrypt_whole_to logical out -> 0 if found
+  local line; line=$(CS_L="$1/" awk -F'\t' 'BEGIN { L = ENVIRON["CS_L"] } substr($2, 1, length(L)) == L && substr($2, length(L) + 1) ~ /^=/ { print; exit }' "$T/union")
+  [ -n "$line" ] || return 1
+  g cat-file blob "${line%%	*}" > "$T/d.chunk" && dec_file "$T/d.chunk" "${line##*/}" > "$2"
+}
+
+# Newest workspace manifest for a project key -> $T/ws.<pkey>
+load_ws() {
+  local pk=$1 best
+  best=$(CS_P="p/$pk/ws/" awk -F'\t' 'BEGIN { P = ENVIRON["CS_P"] } substr($2, 1, length(P)) == P { leaf = $2; sub(/^.*\//, "", leaf); ep = leaf; sub(/^.*-/, "", ep); if (ep + 0 >= best) { best = ep + 0; d = $2; sub(/\/[^\/]*$/, "", d) } } END { print d }' "$T/union")
+  [ -n "$best" ] && decrypt_whole_to "$best" "$T/ws.$pk"
+}
+
+clone_repo() {  # clone_repo url dest branch head
+  local url=$1 dst=$2 br=$3 head=$4 alt=
+  case $url in
+    git@github.com:*) alt=https://github.com/${url#git@github.com:} ;;
+    ssh://git@github.com/*) alt=https://github.com/${url#ssh://git@github.com/} ;;
+    https://github.com/*) alt=$url ;;
+  esac
+  if GIT_TERMINAL_PROMPT=0 git clone -q "$url" "$dst" 2>> "$T/clone.err"; then :
+  elif [ -n "$alt" ] && command -v gh >/dev/null 2>&1 && GIT_TERMINAL_PROMPT=0 gh_git clone -q "$alt" "$dst" 2>> "$T/clone.err"; then :
+  else return 1
+  fi
+  [ "$br" != - ] && git -C "$dst" checkout -q "$br" 2>/dev/null
+  if [ "$head" != - ] && ! git -C "$dst" cat-file -e "$head^{commit}" 2>/dev/null; then
+    say "    note: commit ${head:0:12} on $br was never pushed; the clone has the last pushed state"
+  fi
+  return 0
+}
+
+cmd_restore() {
+  local mode=plan clone=0
+  mkdir -p "$T"; trap cleanup EXIT
+  : > "$T/maps"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --plan) mode=plan ;; --apply) mode=apply ;; --clone) clone=1 ;;
+      --map) printf '%s\n' "$2" >> "$T/maps"; shift ;;
+      *) die "unknown option: $1" ;;
+    esac; shift
+  done
+  load_config || die "not set up. Run /cloud-sessions:setup first (it fetches your data key from the vault)"
+  derive_keys || die "data key missing"
+  user_home
+  lock_wait || die "a sync is running and did not finish; try again in a minute"
+  GIT_TERMINAL_PROMPT=0 g fetch -q --depth 1 origin '+refs/heads/m/*:refs/remotes/o/*' 2>> "$CSH/log" || die "could not fetch the backup from $C_REMOTE"
+  build_union || die "the backup is empty"
+  if grep -q '	K/' "$T/union" && ! grep -q "	K/$KC\$" "$T/union"; then die "this machine's data key does not match the backup"; fi
+
+  # Sessions, their project keys (all markers), and each project's folder.
+  cut -f2 "$T/union" | grep -E '^s/[^/]+/t/[0-9]{12}-[0-9]{12}$' | sed 's#/t/[^/]*$##; s#^s/##' | sort -u > "$T/sids"
+  cut -f2 "$T/union" | grep -E '^s/[^/]+/p/[^/]+$' | sed 's#^s/##; s#/p/#	#' > "$T/markers"
+  : > "$T/projmap"
+  local sk sid pkey cwd m newp rule first n used=' '
+  cut -f2 "$T/markers" | sort -u > "$T/pkeys"
+  while IFS= read -r pkey; do
+    cwd=
+    if load_ws "$pkey"; then cwd=$(sed -n 's/^cwd	//p' "$T/ws.$pkey" | head -1); fi
+    if [ -z "$cwd" ]; then
+      n=0
+      while IFS=$'\t' read -r sk _; do
+        n=$((n + 1)); [ $n -gt 5 ] && break
+        first=$(grep -E "	s/$sk/t/000000000000-[0-9]{12}\$" "$T/union" | head -1)
+        [ -n "$first" ] || continue
+        g cat-file blob "${first%%	*}" > "$T/c0" || continue
+        cwd=$(dec_file "$T/c0" "${first##*/}" 2>/dev/null | head -c 65536 | grep -o -m1 '"cwd":"[^"]*"' | sed 's/^"cwd":"//; s/"$//; s/\\\\/\\/g')
+        [ -n "$cwd" ] && break
+      done < <(awk -F'\t' -v p="$pkey" '$2 == p' "$T/markers")
+    fi
+    m=$(grep -F "$pkey=" "$T/maps" | grep "^$pkey=" | head -1)
+    if [ -n "$m" ]; then newp=${m#*=}; rule=manual
+    elif [ -z "$cwd" ]; then newp=-; rule=keep
+    else
+      map_cwd "$cwd"; newp=$NEWP; rule=$RULE
+      if [ $rule = fallback ]; then
+        local base=$newp i=2
+        while case $used in *" $newp "*) true ;; *) false ;; esac; do newp=$base-$i; i=$((i + 1)); done
+      fi
+    fi
+    used="$used$newp "
+    printf '%s\t%s\t%s\t%s\n' "$pkey" "${cwd:--}" "$newp" "$rule" >> "$T/projmap"
+  done < "$T/pkeys"
+
+  if [ $mode = plan ]; then
+    say "Restore plan: $(wc -l < "$T/sids" | tr -d ' ') sessions. Projects (old folder -> new folder):"
+    while IFS=$'\t' read -r pkey cwd newp rule; do
+      n=$(awk -F'\t' -v p="$pkey" '$2 == p' "$T/markers" | wc -l | tr -d ' ')
+      [ "$newp" = - ] && newp="(keep folder name $pkey)"
+      say "  [$rule] $cwd  ->  $newp   ($n sessions; key $pkey)"
+      if [ -f "$T/ws.$pkey" ]; then
+        local rel br head ahead dirty remotes
+        while IFS=$'\t' read -r _ rel br head ahead dirty remotes; do
+          local note=; [ "$ahead" != 0 ] && [ "$ahead" != '?' ] && note=" [had $ahead unpushed commits]"
+          [ "$dirty" != 0 ] && note="$note [had uncommitted changes]"
+          [ -z "$remotes" ] && note="$note [no remote: cannot clone]"
+          say "      repo $rel ($br) ${remotes%% *}$note"
+        done < <(grep '^repo	' "$T/ws.$pkey")
+      fi
+    done < "$T/projmap"
+    say ""
+    say "Rules: home = same path under your new home folder (exists); fallback = ~/restored/<name> (created);"
+    say "       manual = from --map. Change a row with: --map <key>=<absolute path>"
+    say "Apply with: cloud-sessions restore --apply [--clone] [--map <key>=<path> ...]"
+    say "  --clone also git-clones the listed repos into the new folders."
+    return 0
+  fi
+
+  # Point this machine's branch at the union so nothing is uploaded twice.
+  local base own; base=$(g for-each-ref --sort=-committerdate --count=1 --format='%(objectname)' refs/remotes/o/)
+  own=$(g rev-parse -q --verify "$REF^0" 2>/dev/null)
+  rm -f "$T/marks"
+  {
+    tick
+    printf 'commit %s\nmark :1\ncommitter cloud-sessions <cloud-sessions@localhost> %s +0000\ndata 7\nrestore\n' "$REF" "$NOW"
+    printf 'from %s\n' "${own:-$base}"
+    printf 'deleteall\n'
+    local sha path
+    while IFS=$'\t' read -r sha path; do fq "$path"; printf 'M 100644 %s %s\n' "$sha" "$FQ"; done < "$T/union"
+    printf '\n'
+  } | g fast-import --quiet --force --export-marks="$T/marks" 2>> "$CSH/log"
+  [ "${PIPESTATUS[1]}" = 0 ] || die "could not build the restore commit"
+
+  local keepdays; keepdays=$(sed -n 's/.*"cleanupPeriodDays"[^0-9]*\([0-9]*\).*/\1/p' "$CR/settings.json" 2>/dev/null | head -1)
+  mkdir -p "$CR/projects" "$CSH/origins"
+  : > "$T/encmap"; : > "$T/forked"
+  # Project key -> local folder name
+  while IFS=$'\t' read -r pkey cwd newp rule; do
+    local enc
+    if [ "$newp" != - ]; then
+      mkdir -p "$newp" 2>/dev/null
+      local nat; nat=$(native_path "$newp")
+      enc=$(encode_dir "$nat")
+      printf '%s\n' "$nat" > "$CSH/origins/$enc"
+    else enc=$pkey
+    fi
+    printf '%s\t%s\t%s\n' "$pkey" "$enc" "$newp" >> "$T/encmap"
+  done < "$T/projmap"
+
+  local p rest enc
+  while IFS= read -r sk; do
+    sid=${sk%%@*}
+    pkey=$(awk -F'\t' -v s="$sk" '$1 == s { print $2; exit }' "$T/markers"); [ -n "$pkey" ] || pkey=unknown
+    enc=$(awk -F'\t' -v p="$pkey" '$1 == p { print $2; exit }' "$T/encmap"); enc=${enc:-$pkey}
+    assemble_stream "$T/union" "s/$sk/t" "$T/r.jsonl" || { say "could not rebuild session $sid"; continue; }
+    place_file "$T/r.jsonl" "$CR/projects/$enc/$sid.jsonl" "$keepdays" "s/$sk/t"
+    # Subagent logs and other session files
+    while IFS= read -r p; do
+      rest=${p#s/$sk/d/}
+      case $rest in *.g[0-9]*) continue ;; esac
+      if grep -qE "	$p/[0-9]{12}-[0-9]{12}\$" "$T/union"; then
+        assemble_stream "$T/union" "$p" "$T/r.sub" && place_file "$T/r.sub" "$CR/projects/$enc/$sid/$rest" "$keepdays" "$p"
+      else
+        restore_whole "$p" "$CR/projects/$enc/$sid/$rest"
+      fi
+    done < <(cut -f2 "$T/union" | grep "^s/$sk/d/" | sed 's#/[^/]*$##' | sort -u)
+  done < "$T/sids"
+
+  # Project memory (newest copy first, so it wins) and home files: only where
+  # nothing exists locally.
+  cut -f2 "$T/union" | grep -E '^p/[^/]+/memory/' | awk -F/ '{ leaf = $NF; ep = leaf; if (ep ~ /-[0-9]+$/) sub(/^.*-/, "", ep); else ep = 0; d = $0; sub(/\/[^\/]*$/, "", d); print ep "\t" d }' |
+    sort -t "$(printf '\t')" -k1,1nr | cut -f2 > "$T/mem"
+  while IFS= read -r p; do
+    pkey=${p#p/}; pkey=${pkey%%/*}; rest=${p#p/$pkey/}
+    enc=$(awk -F'\t' -v p="$pkey" '$1 == p { print $2; exit }' "$T/encmap"); enc=${enc:-$pkey}
+    restore_whole "$p" "$CR/projects/$enc/$rest"
+  done < "$T/mem"
+  while IFS= read -r p; do
+    rest=${p#h/}
+    if [ "$rest" = settings.json ] && [ -f "$CR/settings.json" ]; then
+      restore_whole "$p" "$CR/settings.json.restored" force
+    else
+      restore_whole "$p" "$CR/$rest"
+    fi
+  done < <(cut -f2 "$T/union" | grep '^h/' | sed 's#/[^/]*$##' | sort -u)
+
+  # Diverged streams: move the backup's version aside on this machine's branch.
+  if [ -s "$T/forked" ]; then
+    rm -f "$T/marks"
+    {
+      tick
+      printf 'commit %s\nmark :1\ncommitter cloud-sessions <cloud-sessions@localhost> %s +0000\ndata 22\nrestore: keep diverged\n' "$REF" "$NOW"
+      printf 'from %s^0\n' "$REF"
+      local L gen fa
+      while IFS= read -r L; do
+        gen=$(CS_L="$L.g" awk -F'\t' 'BEGIN { L = ENVIRON["CS_L"] } substr($2, 1, length(L)) == L { r = substr($2, length(L) + 1); sub(/\/.*/, "", r); if (r + 0 > m) m = r + 0 } END { print m + 0 }' "$T/union")
+        fq "$L"; fa=$FQ; fq "$L.g$((gen + 1))"
+        printf 'R %s %s\n' "$fa" "$FQ"
+      done < "$T/forked"
+      printf '\n'
+    } | g fast-import --quiet --export-marks="$T/marks" 2>> "$CSH/log"
+    [ "${PIPESTATUS[1]}" = 0 ] || say "warning: could not record diverged sessions; check $CSH/log"
+  fi
+
+  # Workspace repos
+  if [ $clone = 1 ]; then
+    local cloned=0 failed=0 skipped_r=0 rel br head ahead dirty remotes url dst
+    while IFS=$'\t' read -r pkey enc newp; do
+      [ "$newp" != - ] && [ -f "$T/ws.$pkey" ] || continue
+      while IFS=$'\t' read -r _ rel br head ahead dirty remotes; do
+        url=; case " $remotes " in *" origin="*) url=${remotes#*origin=}; url=${url%% *} ;; *) url=${remotes#*=}; url=${url%% *} ;; esac
+        [ -n "$remotes" ] && [ -n "$url" ] || { say "  skip $rel: no remote"; skipped_r=$((skipped_r + 1)); continue; }
+        if [ "$rel" = . ]; then dst=$newp; else dst=$newp/$rel; fi
+        if [ -e "$dst/.git" ]; then skipped_r=$((skipped_r + 1)); continue; fi
+        if [ -d "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then say "  skip $dst: folder not empty"; skipped_r=$((skipped_r + 1)); continue; fi
+        say "  cloning $url -> $dst"
+        if clone_repo "$url" "$dst" "$br" "$head"; then cloned=$((cloned + 1)); else say "    clone failed (see $T/clone.err)"; failed=$((failed + 1)); fi
+      done < <(grep '^repo	' "$T/ws.$pkey" | sort -t "$(printf '\t')" -k2,2)
+    done < "$T/encmap"
+    say "Repos: $cloned cloned, $skipped_r already present or skipped, $failed failed."
+  fi
+
+  rm -f "$CSH/hold"; : > "$CSH/reconcile"; : > "$CSH/ws-dirty"
+  say "Restored $RESTORED files ($SKIPPED already up to date, $FORKS kept aside as conflicts in $CSH/forks)."
+  [ -f "$CR/settings.json.restored" ] && say "Your old settings were saved as $CR/settings.json.restored. Merge them by hand (paths may differ on this machine)."
+  if [ "${keepdays:-0}" -lt 365 ] 2>/dev/null; then
+    say "NOTE: cleanupPeriodDays is below 365, so restored sessions got today's date to stop Claude Code deleting them."
+    say "      Add \"cleanupPeriodDays\": 3650 to $CR/settings.json."
+  fi
   UNPUSHED=1
   if push_now; then say "This machine ($MID) now continues the backup."; else say "Push failed for now; the background worker will retry."; fi
+  lock_release
   kick
 }
 
@@ -960,13 +1351,13 @@ cmd_recovery_code() {
 
 cmd_doctor() {
   local t
-  for t in git openssl gzip ssh ssh-keygen gh awk sed find; do
+  for t in git openssl gzip ssh ssh-keygen gh awk sed find xargs; do
     if command -v $t >/dev/null 2>&1; then say "ok      $t"; else say "MISSING $t"; fi
   done
   say "bash    $BASH_VERSION"
   claude_root; say "claude  $CR"
-  load_config && say "config  ok (machine $MID)" || say "config  not set up"
-  derive_keys && say "key     ok" || say "key     missing"
+  if load_config; then say "config  ok (machine $MID)"; else say "config  not set up"; fi
+  if derive_keys; then say "key     ok"; else say "key     missing"; fi
 }
 
 usage() {
@@ -976,7 +1367,7 @@ cloud-sessions $CS_VERSION: back up Claude Code sessions to your private GitHub 
   setup [--repo o/r] [--vault o/r]       create repos and keys, first backup
   status                                 what is backed up, last push
   sync [--wait]                          sync now
-  restore [--plan | --apply] [--map key=path ...]
+  restore [--plan | --apply] [--clone] [--map key=path ...]
   verify                                 compare the backup with local files
   pause | resume                         stop or restart background syncing
   recovery-code                          print the data key (run in your own terminal)
@@ -999,6 +1390,7 @@ main() {
     recovery-code) cmd_recovery_code ;;
     doctor) cmd_doctor ;;
     version) say "$CS_VERSION" ;;
+    __encode) encode_dir "$1"; echo ;;
     *) usage ;;
   esac
 }
