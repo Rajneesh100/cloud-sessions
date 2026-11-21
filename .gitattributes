@@ -1,0 +1,5 @@
+# Bash scripts must keep LF on every OS (Git for Windows defaults to autocrlf=true).
+* text=auto eol=lf
+bin/* text eol=lf
+*.sh text eol=lf
+tests/fixtures/** -text

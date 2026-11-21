@@ -1,0 +1,4 @@
+# Test sandboxes (temporary HOME, file:// remotes). Never leaves this folder.
+.tmp/
+*.log
+.DS_Store
