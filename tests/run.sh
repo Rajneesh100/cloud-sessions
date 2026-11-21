@@ -32,7 +32,7 @@ git init -q --bare "$SB/data.git"; git init -q --bare "$SB/vault.git"
 SETUP_ARGS=(--no-gh --yes --remote "file://$SB/data.git" --vault-remote "file://$SB/vault.git")
 
 # The project folder of machine 1, with a few git repos in it.
-WS1=$SB/m1/home/Desktop/iot
+WS1=$SB/m1/home/Desktop/myapp
 mkdir -p "$WS1" "$SB/remotes"
 for r in app lib; do
   gitq init -q --bare "$SB/remotes/$r.git"
@@ -47,7 +47,7 @@ line() { printf '{"type":"user","cwd":"%s","timestamp":"2026-11-%02dT10:00:00.00
 
 echo "T1 first backup on machine 1"
 machine 1
-P=$CLAUDE_CONFIG_DIR/projects/c--Users-dell-Desktop-iot
+P=$CLAUDE_CONFIG_DIR/projects/c--Users-you-Desktop-myapp
 S1=11111111-1111-1111-1111-111111111111
 mkdir -p "$P/$S1/subagents" "$P/memory" "$CLAUDE_CONFIG_DIR/sessions" "$CLAUDE_CONFIG_DIR/ide" "$CLAUDE_CONFIG_DIR/file-history/$S1" "$CLAUDE_CONFIG_DIR/agents"
 for i in 1 2 3; do line $i; done > "$P/$S1.jsonl"
@@ -73,7 +73,7 @@ check "memory, settings, agents in repo" sh -c "git --git-dir='$SB/data.git' ls-
 check "file with a space in its name backed up" in_tree '^h/agents/my agent.md/='
 check "skill inside a nested git repo backed up" in_tree '^h/skills/myskill/SKILL.md/='
 if in_tree '\.git/'; then bad "nested .git contents excluded"; else ok "nested .git contents excluded"; fi
-check "workspace manifest in repo" in_tree '^p/c--Users-dell-Desktop-iot/ws/'
+check "workspace manifest in repo" in_tree '^p/c--Users-you-Desktop-myapp/ws/'
 
 echo "T3 never-sync"
 if remote_tree | grep -Eq 'credentials|\.key|/ide/|settings\.local|file-history|\.env'; then bad "secret paths excluded"; else ok "secret paths excluded"; fi
@@ -128,7 +128,7 @@ check "deleted session still in backup" in_tree "^s/$S2/t/"
 echo "T11 SessionStart records the launch folder"
 printf '{"session_id":"x","transcript_path":"%s","cwd":"%s","hook_event_name":"SessionStart"}' \
   "$(native "$P/$S1.jsonl" | sed 's/\\/\\\\/g')" "$(native "$WS1" | sed 's/\\/\\\\/g')" | $CS hook start > "$SB/hook.out"
-check "origin recorded" grep -qF "$(native "$WS1")" "$CLOUD_SESSIONS_HOME/origins/c--Users-dell-Desktop-iot"
+check "origin recorded" grep -qF "$(native "$WS1")" "$CLOUD_SESSIONS_HOME/origins/c--Users-you-Desktop-myapp"
 check "hook output is empty or valid JSON" sh -c "[ ! -s '$SB/hook.out' ] || grep -q '^{\"systemMessage\":' '$SB/hook.out'"
 stop_workers; sleep 1; rm -rf "$CLOUD_SESSIONS_HOME/lock"
 
@@ -180,13 +180,13 @@ check "machine 2 sees existing backup" grep -q 'existing backup' "$SB/setup2.out
 check "same data key" cmp "$SB/m1/cs/dk" "$SB/m2/cs/dk"
 $CS restore --plan > "$SB/plan2.out" 2>&1
 check "plan lists workspace repos" sh -c "grep -q 'repo app (feature)' '$SB/plan2.out' && grep -q 'unpushed' '$SB/plan2.out'"
-WS2=$SB/m2/home/work/iot
-$CS restore --apply --clone --map "c--Users-dell-Desktop-iot=$WS2" > "$SB/restore2.out" 2>&1
+WS2=$SB/m2/home/work/myapp
+$CS restore --apply --clone --map "c--Users-you-Desktop-myapp=$WS2" > "$SB/restore2.out" 2>&1
 ENC2=$($CS __encode "$(native "$WS2")")
 R=$CLAUDE_CONFIG_DIR/projects/$ENC2
 check "restored into remapped project folder" test -f "$R/$S1.jsonl"
-check "transcript byte-identical" cmp "$SB/m1/claude/projects/c--Users-dell-Desktop-iot/$S1.jsonl" "$R/$S1.jsonl"
-check "subagent byte-identical" cmp "$SB/m1/claude/projects/c--Users-dell-Desktop-iot/$S1/subagents/agent-a.jsonl" "$R/$S1/subagents/agent-a.jsonl"
+check "transcript byte-identical" cmp "$SB/m1/claude/projects/c--Users-you-Desktop-myapp/$S1.jsonl" "$R/$S1.jsonl"
+check "subagent byte-identical" cmp "$SB/m1/claude/projects/c--Users-you-Desktop-myapp/$S1/subagents/agent-a.jsonl" "$R/$S1/subagents/agent-a.jsonl"
 check "deleted-on-m1 session restored" test -f "$R/$S2.jsonl"
 check "memory restored" test -f "$R/memory/MEMORY.md"
 check "local settings kept, old saved aside" sh -c "grep -q sonnet '$CLAUDE_CONFIG_DIR/settings.json' && grep -q opus '$CLAUDE_CONFIG_DIR/settings.json.restored'"
@@ -218,7 +218,7 @@ else
 fi
 
 echo "T16 project folder name encoding"
-[ "$($CS __encode 'c:\Users\dell\Desktop\iot')" = c--Users-dell-Desktop-iot ] && ok "windows path" || bad "windows path"
+[ "$($CS __encode 'c:\Users\you\Desktop\myapp')" = c--Users-you-Desktop-myapp ] && ok "windows path" || bad "windows path"
 [ "$($CS __encode '/Users/raj/code/my app')" = -Users-raj-code-my-app ] && ok "mac path with space" || bad "mac path with space"
 [ "$($CS __encode "/home/r/caf$(printf '\303\251')/x$(printf '\360\237\230\200')")" = -home-r-caf--x-- ] && ok "non-ASCII (UTF-16 units)" || bad "non-ASCII (UTF-16 units)"
 
@@ -250,6 +250,26 @@ printf '{"title":"long"}\n' > "$LP/$S5/custom-title.json"; printf '{"m":1}\n' > 
 $CS sync --wait >/dev/null 2>&1
 check "long-path session side file backed up" in_tree "^s/$S5/d/custom-title.json/="
 check "long-path subagent meta backed up" in_tree "^s/$S5/d/subagents/agent-a.meta.json/="
+
+echo "T19 recovery code restores access when the vault is lost"
+machine 4
+git init -q --bare "$SB/vault4.git"
+$CS setup --no-gh --yes --remote "file://$SB/data.git" --vault-remote "file://$SB/vault4.git" --key-file "$SB/m1/cs/dk" > "$SB/setup4.out" 2>&1
+check "setup accepts the recovery code" grep -q 'existing backup' "$SB/setup4.out"
+check "empty vault refilled with it" sh -c "git --git-dir='$SB/vault4.git' show main:data-key | cmp -s - '$SB/m1/cs/dk'"
+$CS restore --apply > "$SB/restore4.out" 2>&1
+check "restore works with the recovery code" grep -q '^Restored' "$SB/restore4.out"
+printf 'not-a-key\n' > "$SB/badkey"; rm -rf "$SB/m5"; machine 5
+$CS setup --no-gh --yes --remote "file://$SB/data.git" --vault-remote "file://$SB/vault4.git" --key-file "$SB/badkey" > "$SB/setup5.out" 2>&1
+check "garbage recovery code rejected" grep -q 'does not hold a recovery code' "$SB/setup5.out"
+stop_workers
+
+echo "T20 an older plugin copy never replaces a newer worker"
+machine 1
+sed -i 's/^CS_VERSION=.*/CS_VERSION=99.0.0/' "$CLOUD_SESSIONS_HOME/bin/cloud-sessions"
+$CS resume >/dev/null 2>&1
+check "newer worker kept" grep -q '^CS_VERSION=99.0.0' "$CLOUD_SESSIONS_HOME/bin/cloud-sessions"
+stop_workers; rm -f "$CLOUD_SESSIONS_HOME/bin/cloud-sessions"
 
 stop_workers
 echo

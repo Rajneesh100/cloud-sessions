@@ -1,7 +1,6 @@
 ---
-description: Pause or resume background backup (for example before pasting something sensitive)
-argument-hint: "[resume]"
+description: Pause background backup (for example before pasting something sensitive)
 allowed-tools: Bash(cloud-sessions:*)
 ---
 
-If the argument is "resume", run `cloud-sessions resume`. Otherwise run `cloud-sessions pause`. Report the result in one line. Note: while paused nothing is uploaded, but the local transcript still contains everything; it will be backed up after resuming.
+Run `cloud-sessions pause` and report the result in one line. Tell the user that `/cloud-sessions:resume` starts it again. While paused nothing is uploaded, but the local transcript still has everything, and it will be backed up after resuming.

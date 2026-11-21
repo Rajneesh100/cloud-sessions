@@ -20,7 +20,7 @@ What the encryption still buys you:
 - If the data repo is ever made public, forked or shared, it is unreadable without the separate vault.
 - GitHub never stores readable transcripts, and secret scanning or push protection never blocks a push because you pasted a key into a chat.
 
-Lost the GitHub account itself? Run `cloud-sessions recovery-code` (in your own terminal, never in a chat) and keep the printed key in a password manager.
+Keep a recovery code: run `bash ~/.cloud-sessions/bin/cloud-sessions recovery-code` in your own terminal (never in a chat) and save it in a password manager. If the vault repo is ever lost or emptied, `setup --key-file <file>` takes the code back and refills the vault. The code can't help if the data repo itself is lost.
 
 ## What a reader of the data repo can see without the key
 File contents (transcripts, memory, settings, workspace manifests) are encrypted. The tree and commit metadata are not:
@@ -30,10 +30,16 @@ File contents (transcripts, memory, settings, workspace manifests) are encrypted
 - **Machine ids** (derived from the hostname) and the times of every sync.
 - **Approximate sizes:** stream byte offsets are in the chunk names, so how much you wrote per session over time is visible.
 
-## Known limits (v0.2)
+## Known limits
 - **The data key is cached in plain form** at `~/.cloud-sessions/dk` (mode 600). Moving it to the OS keychain is planned.
 - **The derived keys are passed to `openssl` as command-line arguments** (`-K`, `-hmac`). Other processes of the same user, or an administrator, can see them in the process list while a sync runs. Feeding keys through pipes instead is planned.
 - **The blob MAC binds the leaf name but not the full path.** Someone who can write to the data repo, meaning one of your own machines' deploy keys, could move a valid blob to another path.
 - **A write deploy key can force-push its machine's branch.** Personal private repos can't protect branches. Keep backups of important machines' branches, or revoke keys of lost machines quickly.
 - **The background timer** runs `~/.cloud-sessions/bin/cloud-sessions tick` as you, with no extra privileges. It is a scheduled task named `cloud-sessions` on Windows, `com.github.cloud-sessions` in LaunchAgents on macOS, or a tagged crontab line on Linux. `cloud-sessions schedule off` removes it.
 - **Pausing (`cloud-sessions pause`) stops uploads only.** The local transcript still contains whatever you pasted.
+
+## Encryption, honestly
+The encryption is built from standard primitives with the `openssl` command line (AES-256-CTR, HMAC-SHA256, encrypt-then-MAC; see FORMAT.md). It has not been independently audited.
+
+## Reporting a problem
+Please report security issues privately through GitHub: the repo's Security tab → "Report a vulnerability". Don't open a public issue.

@@ -8,7 +8,7 @@
 # Portable bash (3.2+) plus git, openssl, gzip and coreutils. gh is used only
 # by setup and restore.
 
-CS_VERSION=0.3.2
+CS_VERSION=0.3.3
 set -u
 umask 077
 
@@ -712,9 +712,22 @@ cmd_worker() {
   done
 }
 
+ver_lt() {  # ver_lt a b: version a is older than b
+  local IFS=. i a b; a=($1); b=($2)
+  for i in 0 1 2; do
+    [ "${a[i]:-0}" -lt "${b[i]:-0}" ] 2>/dev/null && return 0
+    [ "${a[i]:-0}" -gt "${b[i]:-0}" ] 2>/dev/null && return 1
+  done
+  return 1
+}
+
+# The worker runs from a stable copy, so a plugin update can't break a running
+# worker. An older copy of the plugin never replaces a newer worker.
 install_stable() {
-  local src=${BASH_SOURCE[0]} dst=$CSH/bin/cloud-sessions
+  local src=${BASH_SOURCE[0]} dst=$CSH/bin/cloud-sessions inst
   [ "$src" -ef "$dst" ] && return 0
+  inst=$(sed -n 's/^CS_VERSION=//p' "$dst" 2>/dev/null | head -1)
+  [ -n "$inst" ] && ver_lt "$CS_VERSION" "$inst" && return 0
   if ! cmp -s "$src" "$dst" 2>/dev/null; then
     mkdir -p "$CSH/bin" && cp "$src" "$dst.tmp.$$" && chmod 755 "$dst.tmp.$$" && mv -f "$dst.tmp.$$" "$dst"
   fi
@@ -791,18 +804,27 @@ gh_slug() {  # gh_slug url -> owner/name for github.com URLs, else empty
 }
 
 cmd_setup() {
-  local repo= vault= remote= vremote= use_gh=1 yes=0 newkey=0 timer=1
+  local repo= vault= remote= vremote= use_gh=1 yes=0 newkey=0 timer=1 keyfile=
   [ -n "${CLOUD_SESSIONS_NO_SCHEDULE:-}" ] && timer=0
   while [ $# -gt 0 ]; do
     case $1 in
       --repo) repo=$2; shift ;; --vault) vault=$2; shift ;;
       --remote) remote=$2; shift ;; --vault-remote) vremote=$2; shift ;;
       --no-gh) use_gh=0 ;; --yes|-y) yes=1 ;; --new-key) newkey=1 ;; --no-schedule) timer=0 ;;
+      --key-file) keyfile=$2; shift ;;
       *) die "unknown option: $1" ;;
     esac; shift
   done
   need git; need openssl; need gzip
   mkdir -p "$CSH" && chmod 700 "$CSH"
+  # Recovery code (from `recovery-code`), for when the vault repo is lost. An
+  # empty vault gets refilled with it below.
+  if [ -n "$keyfile" ]; then
+    local kf; kf=$(tr -d " \r\n" < "$keyfile" 2>/dev/null) || die "cannot read $keyfile"
+    [[ $kf =~ ^[0-9a-f]{64}$ ]] || die "$keyfile does not hold a recovery code (64 hex characters)"
+    [ -s "$CSH/dk" ] && [ "$(tr -d "$CRCHAR" < "$CSH/dk")" != "$kf" ] && die "this machine already has a different data key in $CSH/dk"
+    printf '%s\n' "$kf" > "$CSH/dk"; chmod 600 "$CSH/dk"
+  fi
   claude_root; user_home
   mkdir -p "$T"; trap cleanup EXIT
   local user=
@@ -1516,6 +1538,7 @@ usage() {
 cloud-sessions $CS_VERSION: back up Claude Code sessions to your private GitHub repo
 
   setup [--repo o/r] [--vault o/r] [--no-schedule]
+        [--key-file <file with recovery code>]
                                          create repos and keys, first backup
   status                                 what is backed up, last push
   sync [--wait]                          sync now
