@@ -1,0 +1,9 @@
+{
+  "name": "cloud-sessions",
+  "version": "0.1.0",
+  "description": "Back up your Claude Code sessions, memory and settings to your own private GitHub repo (encrypted, tiny pushes) and restore them on any machine.",
+  "author": { "name": "Rajneesh100" },
+  "repository": "https://github.com/Rajneesh100/cloud-sessions",
+  "license": "MIT",
+  "keywords": ["backup", "sync", "sessions", "github", "restore"]
+}

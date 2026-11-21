@@ -1,26 +1,83 @@
 # cloud-sessions
 
-A Claude Code plugin that backs up every local Claude Code session (transcripts, subagent logs, memory, plans, todos, settings, skills, agents, commands, CLAUDE.md) to **your own private GitHub repo**. The backup is **encrypted**, and each push stays small. On a new machine you sign in with `gh auth login`, run `/cloud-sessions:restore`, and `/resume` works as before.
+Lose your laptop, keep your Claude Code sessions.
 
-> Status: in development (M0/M1). See [docs/PLAN.md](docs/PLAN.md) for the plan and [docs/DESIGN.md](docs/DESIGN.md) for the full design.
+cloud-sessions is a Claude Code plugin. It quietly backs up every local session to **your own private GitHub repo**, encrypted. Each turn adds only a few KB. On a new machine (even a different OS or username) you sign in to GitHub, run one command, and `/resume` works exactly as before.
 
-## How it works
+**What is backed up:**
+- transcripts and subagent logs
+- per-project memory
+- plans, todos
+- `settings.json`, `CLAUDE.md`, keybindings, agents, commands, skills, output styles
+- your plugin marketplaces list
 
-- Claude Code hooks start a small background worker. The worker batches changes and pushes them to `<you>/claude-sessions-data`, one branch per machine.
-- Only the **new bytes** of each transcript are pushed, gzipped and encrypted (AES-256-CTR + HMAC-SHA256). A typical turn costs about 6–15 KB.
-- The data key lives in a second private repo, `<you>/claude-sessions-vault`. Your GitHub login is the only thing you need to restore. There is no passphrase to lose.
-- Deletions are never synced, so Claude Code's 30-day cleanup can't erase your backup.
+## Install
 
-This is **backup + restore**, not real-time two-way sync between two machines that are both in use.
+```bash
+gh auth login                                        # once per machine (browser sign-in)
+claude plugin marketplace add Rajneesh100/cloud-sessions
+claude plugin install cloud-sessions@cloud-sessions
+```
 
-## Requirements
+Then, inside Claude Code:
 
-`bash`, `git`, `openssl`, `ssh` (all bundled with Git for Windows, macOS and Linux), plus the `gh` CLI for setup and restore.
+```
+/cloud-sessions:setup
+```
 
-## Recommended right now
+Setup does four things:
+1. Creates two **private** repos: `<you>/claude-sessions-data` (encrypted backup) and `<you>/claude-sessions-vault` (the key).
+2. Adds an SSH deploy key for this machine.
+3. Uploads the first backup.
+4. From then on, backs up in the background after every turn.
 
-Claude Code deletes transcripts older than 30 days by default. Add this to `~/.claude/settings.json`:
+**Also do this:** Claude Code deletes sessions older than 30 days. Add this to `~/.claude/settings.json`:
 
 ```json
 "cleanupPeriodDays": 3650
+```
+
+## New machine
+
+```bash
+gh auth login
+claude plugin marketplace add Rajneesh100/cloud-sessions
+claude plugin install cloud-sessions@cloud-sessions
+```
+
+```
+/cloud-sessions:setup      # finds your existing backup and fetches the key from the vault
+/cloud-sessions:restore    # shows where each project will go, asks you, then restores
+```
+
+Restore puts each project under the same path relative to your new home folder, if that folder exists (for example `/Users/raj/code/app` → `C:\Users\raj\code\app`). Otherwise it uses `~/restored/<name>`, and you can override any row with `--map`. Restore never overwrites a longer or different local file.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/cloud-sessions:status` | last push, unpushed commits, warnings |
+| `/cloud-sessions:sync` | back up now and wait |
+| `/cloud-sessions:verify` | check the backup is byte-identical to local files |
+| `/cloud-sessions:pause` / `resume` | stop or start background backup |
+| `/cloud-sessions:restore` | restore onto this machine |
+
+The same commands work in a terminal as `cloud-sessions <command>` (the script is `bin/cloud-sessions`).
+
+## How it works
+
+- Hooks (`Stop`, `UserPromptSubmit`, `SubagentStop`, `PreCompact`, `SessionStart`, `SessionEnd`) only touch a marker file and start a background worker if one isn't running. **Nothing blocks your turn.**
+- The worker waits for 10 s of quiet (at most 60 s), then for each changed transcript encrypts **only the new bytes** as an immutable chunk. It makes one commit with `git fast-import` and pushes its own branch `m/<machine-id>`.
+- **Typical cost per turn:** a 4–9 KB turn becomes a 1–4 KB pack plus SSH overhead.
+- **Nothing is ever deleted from the backup.** Local cleanup, deleted sessions and rewritten files all keep their old versions.
+- **Requirements:** `bash`, `git`, `openssl`, `gzip`, `ssh` (all included with Git for Windows, macOS and Linux) and `gh` for setup and restore.
+
+This is **backup + restore**. It is not live two-way sync between two machines that are both in use.
+
+See [SECURITY.md](SECURITY.md) for the threat model, [FORMAT.md](FORMAT.md) for the repo format, and [docs/](docs/) for the plan, design and research.
+
+## Development
+
+```bash
+bash tests/run.sh        # end-to-end tests in a sandbox under ./.tmp (file:// remotes)
 ```

@@ -1,0 +1,11 @@
+{
+  "name": "cloud-sessions",
+  "owner": { "name": "Rajneesh100" },
+  "plugins": [
+    {
+      "name": "cloud-sessions",
+      "source": "./",
+      "description": "Encrypted backup of Claude Code sessions to your private GitHub repo, with restore on any machine."
+    }
+  ]
+}
