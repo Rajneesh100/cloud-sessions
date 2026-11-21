@@ -8,7 +8,7 @@
 # Portable bash (3.2+) plus git, openssl, gzip and coreutils. gh is used only
 # by setup and restore.
 
-CS_VERSION=0.3.1
+CS_VERSION=0.3.2
 set -u
 umask 077
 
@@ -174,7 +174,18 @@ hash_names() {
   [ -s "$2" ] || return 0
   ( cd "$1" && tr '\n' '\0' < "$2" | xargs -0 openssl dgst -sha256 -hmac "$NK" -r 2>/dev/null ) | tr -d '\r' |
     awk '{ if (match($0, /^[0-9a-f]+ [ *]/)) print substr($0, RLENGTH + 1) "\t" substr($0, 1, 16)
-           else if (match($0, /\)= [0-9a-f]+$/)) { p = substr($0, 1, RSTART - 1); sub(/^[^(]*\(/, "", p); print p "\t" substr($0, RSTART + 3, 16) } }'
+           else if (match($0, /\)= [0-9a-f]+$/)) { p = substr($0, 1, RSTART - 1); sub(/^[^(]*\(/, "", p); print p "\t" substr($0, RSTART + 3, 16) } }' > "$T/hn.out"
+  cat "$T/hn.out"
+  # Native Windows openssl cannot open paths over 260 characters, so hash the
+  # files the batch missed through stdin, one by one.
+  local p h
+  cut -f1 "$T/hn.out" | LC_ALL=C sort > "$T/hn.done"
+  LC_ALL=C sort "$2" | LC_ALL=C comm -23 - "$T/hn.done" | while IFS= read -r p; do
+    [ -f "$1/$p" ] || continue
+    h=$(openssl dgst -sha256 -hmac "$NK" -r < "$1/$p" 2>/dev/null | tr -d "$CRCHAR") && [ ${#h} -ge 16 ] &&
+      printf '%s\t%s\n' "$p" "${h:0:16}"
+  done
+  return 0
 }
 
 name16() {  # name16 < data -> sets H16
@@ -1239,7 +1250,11 @@ cmd_restore() {
   } | g fast-import --quiet --force --export-marks="$T/marks" 2>> "$CSH/log"
   [ "${PIPESTATUS[1]}" = 0 ] || die "could not build the restore commit"
 
-  local keepdays; keepdays=$(sed -n 's/.*"cleanupPeriodDays"[^0-9]*\([0-9]*\).*/\1/p' "$CR/settings.json" 2>/dev/null | head -1)
+  # Restored files keep their dates only if Claude Code won't delete them. Judge by
+  # the settings.json in effect after restore: the local one, else the backup's.
+  local keepdays sf=$CR/settings.json
+  [ -f "$sf" ] || { decrypt_whole_to h/settings.json "$T/settings.bk" && sf=$T/settings.bk; }
+  keepdays=$(sed -n 's/.*"cleanupPeriodDays"[^0-9]*\([0-9]*\).*/\1/p' "$sf" 2>/dev/null | head -1)
   mkdir -p "$CR/projects" "$CSH/origins"
   : > "$T/encmap"; : > "$T/forked"
   # Project key -> local folder name

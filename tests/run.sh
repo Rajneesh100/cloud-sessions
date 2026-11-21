@@ -241,6 +241,16 @@ check "verify after tick" $CS verify
 t0=$(date +%s); $CS tick >/dev/null 2>&1; t1=$(date +%s)
 [ $((t1 - t0)) -le 3 ] && ok "tick with no changes is a quick no-op" || bad "tick with no changes is a quick no-op ($((t1 - t0)) s)"
 
+echo "T18 files whose full path is over 260 characters"
+machine 1
+LP=$CLAUDE_CONFIG_DIR/projects/C--$(printf 'x%.0s' $(seq 1 200))
+S5=55555555-5555-5555-5555-555555555555
+mkdir -p "$LP/$S5/subagents"; line 1 > "$LP/$S5.jsonl"
+printf '{"title":"long"}\n' > "$LP/$S5/custom-title.json"; printf '{"m":1}\n' > "$LP/$S5/subagents/agent-a.meta.json"
+$CS sync --wait >/dev/null 2>&1
+check "long-path session side file backed up" in_tree "^s/$S5/d/custom-title.json/="
+check "long-path subagent meta backed up" in_tree "^s/$S5/d/subagents/agent-a.meta.json/="
+
 stop_workers
 echo
 echo "passed: $PASS  failed: $FAIL"
