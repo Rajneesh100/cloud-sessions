@@ -8,7 +8,7 @@
 # Portable bash (3.2+) plus git, openssl, gzip and coreutils. gh is used only
 # by setup and restore.
 
-CS_VERSION=0.3.3
+CS_VERSION=0.3.4
 set -u
 umask 077
 
@@ -382,7 +382,8 @@ ws_scan() {
         -o -name .git -print -prune 2>/dev/null | sort |
       while IFS= read -r gdir; do
         r=${gdir%/.git}; rel=${r#"$pc"}; rel=${rel#/}; [ -n "$rel" ] || rel=.
-        remotes=$(git -C "$r" config --get-regexp '^remote\..*\.url$' 2>/dev/null | sed 's/^remote\.\(.*\)\.url /\1=/' | tr '\n' ' ')
+        # Never record credentials embedded in a URL (https://user:token@host/...).
+        remotes=$(git -C "$r" config --get-regexp '^remote\..*\.url$' 2>/dev/null | sed -e 's/^remote\.\(.*\)\.url /\1=/' -e 's#://[^/@]*@#://#' | tr '\n' ' ')
         branch=$(git -C "$r" symbolic-ref -q --short HEAD 2>/dev/null)
         head=$(git -C "$r" rev-parse -q --verify HEAD 2>/dev/null)
         ahead=$(git -C "$r" rev-list --count '@{u}..HEAD' 2>/dev/null) || ahead='?'
@@ -577,7 +578,9 @@ sync_once() {
   else
     fi_empty "K/$KC"
   fi
-  if [ $full = 1 ] || [ -e "$CSH/ws-dirty" ]; then rm -f "$CSH/ws-dirty"; ws_scan; fi
+  # The macOS timer skips the project-folder crawl (it would trigger privacy
+  # prompts for Desktop/Documents); the next hook-driven sync does it.
+  if [ -z "${CS_NO_WS:-}" ] && { [ $full = 1 ] || [ -e "$CSH/ws-dirty" ]; }; then rm -f "$CSH/ws-dirty"; ws_scan; fi
   list_candidates $full > "$T/cand"
   dup_scan > "$T/dups"
   [ -f "$CSH/badpaths" ] || : > "$CSH/badpaths"
@@ -665,6 +668,7 @@ cmd_worker() {
   log "worker start (pid $$)"
   while :; do
     lock_owned || { log "lost lock, exiting"; exit 0; }
+    [ -e "$CSH/hold" ] && { log "on hold, exiting"; exit 0; }
     tick
     if [ -e "$CSH/dirty" ]; then
       rm -f "$CSH/dirty"
@@ -803,6 +807,21 @@ gh_slug() {  # gh_slug url -> owner/name for github.com URLs, else empty
   printf '%s' "${u%.git}"
 }
 
+# Before a key is written to the vault: does it open the existing backup? Reads
+# only the tips' trees (K/<keycheck>), into a throwaway repo.
+key_fits_backup() {
+  local kg=$T/kc.git r found=0 any=0
+  git init -q --bare "$kg" || return 2
+  git --git-dir="$kg" -c core.sshCommand="$(g config core.sshCommand)" fetch -q --depth 1 --filter=blob:none \
+    "$(g remote get-url origin)" '+refs/heads/m/*:refs/remotes/o/*' 2>/dev/null || { rm -rf "$kg"; return 2; }
+  for r in $(git --git-dir="$kg" for-each-ref --format='%(refname)' refs/remotes/o/); do
+    git --git-dir="$kg" ls-tree --name-only "$r" K/ 2>/dev/null | grep -q . && any=1
+    git --git-dir="$kg" ls-tree -r --name-only "$r" K/ 2>/dev/null | grep -qx "K/$KC" && found=1
+  done
+  rm -rf "$kg"
+  [ $found = 1 ] || [ $any = 0 ]
+}
+
 cmd_setup() {
   local repo= vault= remote= vremote= use_gh=1 yes=0 newkey=0 timer=1 keyfile=
   [ -n "${CLOUD_SESSIONS_NO_SCHEDULE:-}" ] && timer=0
@@ -820,8 +839,10 @@ cmd_setup() {
   # Recovery code (from `recovery-code`), for when the vault repo is lost. An
   # empty vault gets refilled with it below.
   if [ -n "$keyfile" ]; then
-    local kf; kf=$(tr -d " \r\n" < "$keyfile" 2>/dev/null) || die "cannot read $keyfile"
-    [[ $kf =~ ^[0-9a-f]{64}$ ]] || die "$keyfile does not hold a recovery code (64 hex characters)"
+    [ -r "$keyfile" ] || die "cannot read $keyfile"
+    # Accept the saved output of `recovery-code` as is, header line included.
+    local kf; kf=$(tr -d "$CRCHAR" < "$keyfile" | grep -oE '(^|[^0-9a-f])[0-9a-f]{64}([^0-9a-f]|$)' | grep -oE '[0-9a-f]{64}' | head -1)
+    [ -n "$kf" ] || die "$keyfile does not hold a recovery code (64 hex characters)"
     [ -s "$CSH/dk" ] && [ "$(tr -d "$CRCHAR" < "$CSH/dk")" != "$kf" ] && die "this machine already has a different data key in $CSH/dk"
     printf '%s\n' "$kf" > "$CSH/dk"; chmod 600 "$CSH/dk"
   fi
@@ -845,7 +866,7 @@ cmd_setup() {
       fi
     done
     local tfa; tfa=$(gh api user --jq .two_factor_authentication 2>/dev/null)
-    [ "$tfa" = true ] || say "NOTE: could not confirm two-factor authentication on GitHub account $user. Your GitHub login unlocks this backup, so make sure 2FA is on: https://github.com/settings/security"
+    [ "$tfa" = true ] || say "NOTE: setup could not check two-factor authentication on GitHub account $user (a default gh login can't see it). Your GitHub login unlocks this backup, so check that 2FA is on: https://github.com/settings/security"
     remote=${remote:-git@github.com:$repo.git}
     vremote=${vremote:-https://github.com/$vault.git}
   else
@@ -889,7 +910,8 @@ cmd_setup() {
   $G -c core.autocrlf=false clone -q -c core.autocrlf=false "$vremote" "$CSH/vault.tmp" 2>/dev/null || die "cannot clone the vault repo $vremote"
   if git -C "$CSH/vault.tmp" rev-parse -q --verify origin/main >/dev/null 2>&1; then
     git -C "$CSH/vault.tmp" -c core.autocrlf=false checkout -q -B main origin/main 2>/dev/null
-    [ -s "$CSH/vault.tmp/data-key" ] || die "the vault repo has history but no data-key; refusing to create a new key"
+    [ -s "$CSH/vault.tmp/data-key" ] || [ -n "$keyfile" ] ||
+      die "the vault repo has history but no data-key; refusing to create a new key (use --key-file with your recovery code)"
   fi
   local local_ok=0; derive_keys && local_ok=1
   if [ -s "$CSH/vault.tmp/data-key" ]; then
@@ -900,6 +922,14 @@ cmd_setup() {
     say "Using the data key from the vault."
   else
     if [ $local_ok = 1 ]; then
+      if [ -n "$refs" ]; then
+        key_fits_backup; case $? in
+          1) local what="this machine's data key"
+             [ -n "$keyfile" ] && { rm -f "$CSH/dk"; what="this recovery code"; }
+             die "$what does not match the backup in $remote. Nothing was changed." ;;
+          2) die "could not download the backup from $remote to check the key. Nothing was changed." ;;
+        esac
+      fi
       say "The vault is empty: storing this machine's existing data key in it."
     elif [ -n "$refs" ] && [ $newkey = 0 ]; then
       die "the data repo already holds a backup, but the vault has no key. Restore the vault's data-key, or pass --new-key to start a fresh backup (the old one stays unreadable)."
@@ -926,12 +956,14 @@ EOF
   set_config remote "$remote"; set_config vault_remote "$vremote"
   set_config mid "$mid"; set_config root "$CR"
   install_stable
+
+  # Hold before the timer exists, so it can never back up this machine first.
+  local others hold=0; others=$(printf '%s\n' "$refs" | grep -c "refs/heads/m/" ); others=${others:-0}
+  if printf '%s\n' "$refs" | grep -q "refs/heads/m/$mid\$"; then others=$((others - 1)); fi
+  if [ "$others" -gt 0 ] && ! g rev-parse -q --verify "$REF^0" >/dev/null 2>&1; then : > "$CSH/hold"; hold=1; fi
   if [ $timer = 1 ]; then ( cmd_schedule on ) || say "Could not create the background timer; hooks still work. Retry: cloud-sessions schedule on"; fi
 
-  local others; others=$(printf '%s\n' "$refs" | grep -c "refs/heads/m/" ); others=${others:-0}
-  if printf '%s\n' "$refs" | grep -q "refs/heads/m/$mid\$"; then others=$((others - 1)); fi
-  if [ "$others" -gt 0 ] && ! g rev-parse -q --verify "$REF^0" >/dev/null 2>&1; then
-    : > "$CSH/hold"
+  if [ $hold = 1 ]; then
     say "An existing backup was found ($others machine branch(es))."
     say "Syncing is on hold until you restore: run /cloud-sessions:restore (or 'cloud-sessions restore')."
     return 0
@@ -1169,8 +1201,8 @@ clone_repo() {  # clone_repo url dest branch head
     ssh://git@github.com/*) alt=https://github.com/${url#ssh://git@github.com/} ;;
     https://github.com/*) alt=$url ;;
   esac
-  if GIT_TERMINAL_PROMPT=0 git clone -q "$url" "$dst" 2>> "$T/clone.err"; then :
-  elif [ -n "$alt" ] && command -v gh >/dev/null 2>&1 && GIT_TERMINAL_PROMPT=0 gh_git clone -q "$alt" "$dst" 2>> "$T/clone.err"; then :
+  if GIT_TERMINAL_PROMPT=0 git clone -q "$url" "$dst" 2>> "$CSH/clone.err"; then :
+  elif [ -n "$alt" ] && command -v gh >/dev/null 2>&1 && GIT_TERMINAL_PROMPT=0 gh_git clone -q "$alt" "$dst" 2>> "$CSH/clone.err"; then :
   else return 1
   fi
   [ "$br" != - ] && git -C "$dst" checkout -q "$br" 2>/dev/null
@@ -1359,7 +1391,7 @@ cmd_restore() {
         if [ -e "$dst/.git" ]; then skipped_r=$((skipped_r + 1)); continue; fi
         if [ -d "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then say "  skip $dst: folder not empty"; skipped_r=$((skipped_r + 1)); continue; fi
         say "  cloning $url -> $dst"
-        if clone_repo "$url" "$dst" "$br" "$head"; then cloned=$((cloned + 1)); else say "    clone failed (see $T/clone.err)"; failed=$((failed + 1)); fi
+        if clone_repo "$url" "$dst" "$br" "$head"; then cloned=$((cloned + 1)); else say "    clone failed (see $CSH/clone.err)"; failed=$((failed + 1)); fi
       done < <(grep '^repo	' "$T/ws.$pkey" | sort -t "$(printf '\t')" -k2,2)
     done < "$T/encmap"
     say "Repos: $cloned cloned, $skipped_r already present or skipped, $failed failed."
@@ -1405,6 +1437,7 @@ cmd_tick() {
     # background. Sync at once, then exit soon after.
     : > "$CSH/dirty"; : > "$CSH/flush"
     IDLE_S=15
+    [ "$(uname -s)" = Darwin ] && CS_NO_WS=1
     cmd_worker
   fi
   exit 0

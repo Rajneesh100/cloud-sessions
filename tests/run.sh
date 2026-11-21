@@ -219,7 +219,7 @@ fi
 
 echo "T16 project folder name encoding"
 [ "$($CS __encode 'c:\Users\you\Desktop\myapp')" = c--Users-you-Desktop-myapp ] && ok "windows path" || bad "windows path"
-[ "$($CS __encode '/Users/raj/code/my app')" = -Users-raj-code-my-app ] && ok "mac path with space" || bad "mac path with space"
+[ "$($CS __encode '/Users/you/code/my app')" = -Users-you-code-my-app ] && ok "mac path with space" || bad "mac path with space"
 [ "$($CS __encode "/home/r/caf$(printf '\303\251')/x$(printf '\360\237\230\200')")" = -home-r-caf--x-- ] && ok "non-ASCII (UTF-16 units)" || bad "non-ASCII (UTF-16 units)"
 
 echo "T10 crash mid-sync is recoverable"
@@ -263,6 +263,29 @@ printf 'not-a-key\n' > "$SB/badkey"; rm -rf "$SB/m5"; machine 5
 $CS setup --no-gh --yes --remote "file://$SB/data.git" --vault-remote "file://$SB/vault4.git" --key-file "$SB/badkey" > "$SB/setup5.out" 2>&1
 check "garbage recovery code rejected" grep -q 'does not hold a recovery code' "$SB/setup5.out"
 stop_workers
+
+echo "T21 a wrong recovery code is rejected and nothing is stored"
+rm -rf "$SB/m6"; machine 6
+git init -q --bare "$SB/vault6.git"
+openssl rand -hex 32 | tr -d '\r' > "$SB/wrongkey"
+$CS setup --no-gh --yes --remote "file://$SB/data.git" --vault-remote "file://$SB/vault6.git" --key-file "$SB/wrongkey" > "$SB/setup6.out" 2>&1
+check "wrong recovery code rejected" grep -q 'does not match the backup' "$SB/setup6.out"
+check "vault left empty" sh -c "! git --git-dir='$SB/vault6.git' rev-parse -q --verify main"
+check "wrong key not kept" sh -c "[ ! -e '$CLOUD_SESSIONS_HOME/dk' ]"
+{ echo "Recovery code (the data key). Keep it in a password manager, NOT in a chat:"; cat "$SB/m1/cs/dk"; } > "$SB/savedcode"
+rm -rf "$SB/m6"; machine 6
+$CS setup --no-gh --yes --remote "file://$SB/data.git" --vault-remote "file://$SB/vault6.git" --key-file "$SB/savedcode" > "$SB/setup6b.out" 2>&1
+check "saved recovery-code output accepted as is" grep -q 'existing backup' "$SB/setup6b.out"
+stop_workers
+
+echo "T22 credentials in workspace repo URLs are never recorded"
+machine 1
+gitq init -q "$WS1/tokrepo" && git -C "$WS1/tokrepo" remote add origin "https://someone:tok123secret@example.com/x.git"
+: > "$CLOUD_SESSIONS_HOME/ws-dirty"
+$CS sync --wait >/dev/null 2>&1
+check "remote recorded without the token" grep -q 'origin=https://example.com/x.git' "$CLOUD_SESSIONS_HOME/ws/c--Users-you-Desktop-myapp.txt"
+check "token not in manifest" sh -c "! grep -rq tok123secret '$CLOUD_SESSIONS_HOME/ws'"
+rm -rf "$WS1/tokrepo"
 
 echo "T20 an older plugin copy never replaces a newer worker"
 machine 1

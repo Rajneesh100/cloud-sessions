@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Recovery drill: restore your REAL backup from GitHub onto a pretend new
 # machine under ./.tmp/drill, then compare every restored file with your live
-# ~/.claude. GitHub, ~/.claude and ~/.cloud-sessions are only read: the pretend
-# machine pushes to a local copy of the backup repo.
+# ~/.claude. Step 1 is a normal backup (a push to your data repo, like any
+# sync). After that GitHub, ~/.claude and ~/.cloud-sessions are only read: the
+# pretend machine pushes to a local copy of the backup repo.
 #   bash tests/drill.sh            # sessions, memory, settings
 #   bash tests/drill.sh --clone    # ...and git-clone the workspace repos too
 # The sandbox holds plain copies of your chats; delete it with: rm -rf .tmp/drill
+# Needs bash 4+ (macOS: brew install bash).
 
 set -u
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "drill: needs bash 4 or newer (macOS: brew install bash, then run it with that bash)" >&2; exit 1; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CS="bash $ROOT/bin/cloud-sessions"
 D=$ROOT/.tmp/drill
