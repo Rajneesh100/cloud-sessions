@@ -9,6 +9,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CS="bash $ROOT/bin/cloud-sessions"
 SB=$ROOT/.tmp/tests
 PASS=0; FAIL=0
+export CLOUD_SESSIONS_NO_SCHEDULE=1   # never create a real OS timer from the tests
 
 ok()   { PASS=$((PASS + 1)); printf '  ok   %s\n' "$1"; }
 bad()  { FAIL=$((FAIL + 1)); printf '  FAIL %s\n' "$1"; }
@@ -228,6 +229,17 @@ line 70 >> "$P/$S1.jsonl"
 rm -rf "$CLOUD_SESSIONS_HOME/lock"
 $CS sync --wait >/dev/null 2>&1
 check "verify after crash" $CS verify
+
+echo "T17 timer tick backs up without any hook"
+machine 1
+stop_workers; sleep 1; rm -rf "$CLOUD_SESSIONS_HOME/lock"
+B=$(git --git-dir="$SB/data.git" rev-parse "m/$(mid)")
+line 80 >> "$P/$S1.jsonl"
+$CS tick >/dev/null 2>&1
+[ "$(git --git-dir="$SB/data.git" rev-parse "m/$(mid)")" != "$B" ] && ok "tick pushed the new turn" || bad "tick pushed the new turn"
+check "verify after tick" $CS verify
+t0=$(date +%s); $CS tick >/dev/null 2>&1; t1=$(date +%s)
+[ $((t1 - t0)) -le 3 ] && ok "tick with no changes is a quick no-op" || bad "tick with no changes is a quick no-op ($((t1 - t0)) s)"
 
 stop_workers
 echo

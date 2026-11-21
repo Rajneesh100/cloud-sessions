@@ -35,4 +35,5 @@ File contents (transcripts, memory, settings, workspace manifests) are encrypted
 - **The derived keys are passed to `openssl` as command-line arguments** (`-K`, `-hmac`). Other processes of the same user, or an administrator, can see them in the process list while a sync runs. Feeding keys through pipes instead is planned.
 - **The blob MAC binds the leaf name but not the full path.** Someone who can write to the data repo, meaning one of your own machines' deploy keys, could move a valid blob to another path.
 - **A write deploy key can force-push its machine's branch.** Personal private repos can't protect branches. Keep backups of important machines' branches, or revoke keys of lost machines quickly.
+- **The background timer** runs `~/.cloud-sessions/bin/cloud-sessions tick` as you, with no extra privileges. It is a scheduled task named `cloud-sessions` on Windows, `com.github.cloud-sessions` in LaunchAgents on macOS, or a tagged crontab line on Linux. `cloud-sessions schedule off` removes it.
 - **Pausing (`cloud-sessions pause`) stops uploads only.** The local transcript still contains whatever you pasted.

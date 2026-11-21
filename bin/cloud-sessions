@@ -8,7 +8,7 @@
 # Portable bash (3.2+) plus git, openssl, gzip and coreutils. gh is used only
 # by setup and restore.
 
-CS_VERSION=0.2.0
+CS_VERSION=0.3.0
 set -u
 umask 077
 
@@ -780,12 +780,13 @@ gh_slug() {  # gh_slug url -> owner/name for github.com URLs, else empty
 }
 
 cmd_setup() {
-  local repo= vault= remote= vremote= use_gh=1 yes=0 newkey=0
+  local repo= vault= remote= vremote= use_gh=1 yes=0 newkey=0 timer=1
+  [ -n "${CLOUD_SESSIONS_NO_SCHEDULE:-}" ] && timer=0
   while [ $# -gt 0 ]; do
     case $1 in
       --repo) repo=$2; shift ;; --vault) vault=$2; shift ;;
       --remote) remote=$2; shift ;; --vault-remote) vremote=$2; shift ;;
-      --no-gh) use_gh=0 ;; --yes|-y) yes=1 ;; --new-key) newkey=1 ;;
+      --no-gh) use_gh=0 ;; --yes|-y) yes=1 ;; --new-key) newkey=1 ;; --no-schedule) timer=0 ;;
       *) die "unknown option: $1" ;;
     esac; shift
   done
@@ -892,6 +893,7 @@ EOF
   set_config remote "$remote"; set_config vault_remote "$vremote"
   set_config mid "$mid"; set_config root "$CR"
   install_stable
+  if [ $timer = 1 ]; then ( cmd_schedule on ) || say "Could not create the background timer; hooks still work. Retry: cloud-sessions schedule on"; fi
 
   local others; others=$(printf '%s\n' "$refs" | grep -c "refs/heads/m/" ); others=${others:-0}
   if printf '%s\n' "$refs" | grep -q "refs/heads/m/$mid\$"; then others=$((others - 1)); fi
@@ -930,6 +932,7 @@ cmd_status() {
   say "claude dir: $CR"
   local st=; [ -e "$CSH/paused" ] && st=" (PAUSED)"; [ -e "$CSH/hold" ] && st=" (ON HOLD: restore first)"
   if lock_alive; then say "worker:     running$st"; else say "worker:     idle$st"; fi
+  cmd_schedule status
   [ -s "$CSH/sync-error" ] && say "SYNC ERROR: $(cat "$CSH/sync-error")"
   if [ -f "$CSH/status" ]; then
     local lp ok er; lp=$(sed -n 's/^last_push=//p' "$CSH/status"); ok=$(sed -n 's/^last_push_ok=//p' "$CSH/status")
@@ -1338,6 +1341,139 @@ cmd_restore() {
   kick
 }
 
+# ---------------------------------------------------------------- schedule
+
+# Hooks only fire in sessions that loaded the plugin. A per-user OS timer runs
+# `tick` every few minutes, so every chat is backed up even without a hook:
+# terminal, IDE panel, desktop app, and sessions opened before the install.
+TICK_MIN=5
+TASK=cloud-sessions
+
+changed_since_stamp() {
+  local p prune=()
+  [ -f "$CSH/stamp" ] || return 0
+  for p in $PRUNE; do prune+=(-o -path "$CR/$p"); done
+  [ -n "$(find -H "$CR" \( -name .git "${prune[@]}" \) -prune -o -type f -newer "$CSH/stamp" -print 2>/dev/null | head -1)" ]
+}
+
+cmd_tick() {
+  local last=0
+  load_config || exit 0
+  { [ -e "$CSH/paused" ] || [ -e "$CSH/hold" ]; } && exit 0
+  lock_alive && exit 0
+  tick; IFS= read -r last 2>/dev/null < "$CSH/last-reconcile"
+  [ $((NOW - ${last:-0})) -ge 86400 ] && : > "$CSH/reconcile"
+  if [ -e "$CSH/reconcile" ] || [ -e "$CSH/dirty" ] || has_unpushed || changed_since_stamp; then
+    # Run the worker in this process: the timer already runs it in the
+    # background. Sync at once, then exit soon after.
+    : > "$CSH/dirty"; : > "$CSH/flush"
+    IDLE_S=15
+    cmd_worker
+  fi
+  exit 0
+}
+
+xml_escape() { local s=${1//&/&amp;}; s=${s//</&lt;}; s=${s//>/&gt;}; XE=$s; }
+
+sched_windows() {  # sched_windows on|off|status
+  local st=(env MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' schtasks)
+  case $1 in
+    off) "${st[@]}" /Delete /TN "$TASK" /F >/dev/null 2>&1; return 0 ;;
+    status) "${st[@]}" /Query /TN "$TASK" >/dev/null 2>&1 ;;
+    on)
+      local bash_w bin_w
+      bash_w=$(cygpath -w "$BASH") && bin_w=$(cygpath -w "$CSH/bin/cloud-sessions") || return 1
+      xml_escape "--headless \"$bash_w\" \"$bin_w\" tick"
+      # XML instead of /SC flags, to run on battery and never overlap.
+      { printf '\xff\xfe'; iconv -f UTF-8 -t UTF-16LE <<XML
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>cloud-sessions: back up Claude Code sessions every $TICK_MIN minutes (does nothing when nothing changed)</Description></RegistrationInfo>
+  <Triggers>
+    <TimeTrigger><StartBoundary>2020-01-01T00:00:00</StartBoundary><Repetition><Interval>PT${TICK_MIN}M</Interval></Repetition><Enabled>true</Enabled></TimeTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>%SystemRoot%\System32\conhost.exe</Command><Arguments>$XE</Arguments></Exec></Actions>
+</Task>
+XML
+      } > "$CSH/task.xml" || return 1
+      "${st[@]}" /Create /TN "$TASK" /XML "$(cygpath -w "$CSH/task.xml")" /F > "$CSH/task.out" 2>&1
+      local rc=$?; rm -f "$CSH/task.xml"; return $rc ;;
+  esac
+}
+
+sched_launchd() {
+  local label=com.github.cloud-sessions plist=$HOME/Library/LaunchAgents/com.github.cloud-sessions.plist dom=gui/$(id -u)
+  case $1 in
+    off) launchctl bootout "$dom/$label" >/dev/null 2>&1; rm -f "$plist"; return 0 ;;
+    status) launchctl print "$dom/$label" >/dev/null 2>&1 ;;
+    on)
+      mkdir -p "${plist%/*}"
+      xml_escape "$CSH/bin/cloud-sessions"
+      cat > "$plist" <<XML || return 1
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$XE</string><string>tick</string></array>
+  <key>StartInterval</key><integer>$((TICK_MIN * 60))</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>/dev/null</string>
+</dict></plist>
+XML
+      launchctl bootout "$dom/$label" >/dev/null 2>&1
+      launchctl bootstrap "$dom" "$plist" ;;
+  esac
+}
+
+sched_cron() {
+  local tag="# cloud-sessions tick" line
+  command -v crontab >/dev/null 2>&1 || { [ "$1" = on ] && say "no crontab here: run 'cloud-sessions tick' every $TICK_MIN minutes with your own scheduler"; return 1; }
+  case $1 in
+    status) crontab -l 2>/dev/null | grep -qF "$tag" ;;
+    on|off)
+      line="*/$TICK_MIN * * * * bash '$CSH/bin/cloud-sessions' tick >/dev/null 2>&1 $tag"
+      { crontab -l 2>/dev/null | grep -vF "$tag"; [ "$1" = on ] && printf '%s\n' "$line"; } | crontab - ;;
+  esac
+}
+
+sched() {  # sched on|off|status
+  case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*) sched_windows "$1" ;;
+    Darwin) sched_launchd "$1" ;;
+    *) sched_cron "$1" ;;
+  esac
+}
+
+cmd_schedule() {
+  local act=${1:-status}
+  case $act in
+    on)
+      load_config || die "not set up. Run /cloud-sessions:setup"
+      install_stable
+      # Timers start with a bare PATH; tick restores the one seen here.
+      printf '%s\n' "$PATH" > "$CSH/path"
+      sched on || die "could not create the timer: $(cat "$CSH/task.out" 2>/dev/null)"
+      say "Background timer on: every $TICK_MIN minutes, back up any chat that changed (from any Claude Code window)." ;;
+    off) sched off; rm -f "$CSH/path"; say "Background timer off. Hooks still back up chats that loaded the plugin." ;;
+    status) if sched status; then say "timer:      on (every $TICK_MIN min)"; else say "timer:      OFF (run 'cloud-sessions schedule on')"; fi ;;
+    *) die "usage: cloud-sessions schedule on|off|status" ;;
+  esac
+}
+
 # ---------------------------------------------------------------- misc commands
 
 cmd_pause() { mkdir -p "$CSH"; : > "$CSH/paused"; say "cloud-sessions paused. Run 'cloud-sessions resume' to continue."; }
@@ -1364,12 +1500,14 @@ usage() {
   cat <<EOF
 cloud-sessions $CS_VERSION: back up Claude Code sessions to your private GitHub repo
 
-  setup [--repo o/r] [--vault o/r]       create repos and keys, first backup
+  setup [--repo o/r] [--vault o/r] [--no-schedule]
+                                         create repos and keys, first backup
   status                                 what is backed up, last push
   sync [--wait]                          sync now
   restore [--plan | --apply] [--clone] [--map key=path ...]
   verify                                 compare the backup with local files
   pause | resume                         stop or restart background syncing
+  schedule on|off|status                 timer that backs up every chat every 5 min, hooks or not
   recovery-code                          print the data key (run in your own terminal)
   doctor                                 check tools and config
 EOF
@@ -1380,6 +1518,8 @@ main() {
   case $cmd in
     hook) cmd_hook "$@" ;;
     worker) cmd_worker ;;
+    tick) [ -s "$CSH/path" ] && { IFS= read -r PATH < "$CSH/path"; export PATH; }; cmd_tick ;;
+    schedule) cmd_schedule "$@" ;;
     setup) cmd_setup "$@" ;;
     sync) cmd_sync "$@" ;;
     status) cmd_status ;;
