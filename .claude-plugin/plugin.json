@@ -5,5 +5,5 @@
   "author": { "name": "Rajneesh100" },
   "repository": "https://github.com/Rajneesh100/cloud-sessions",
   "license": "MIT",
-  "keywords": ["backup", "sync", "sessions", "github", "restore"]
+  "keywords": ["claude-code", "plugin", "backup", "restore", "sessions", "encryption", "github"]
 }

@@ -1,5 +1,6 @@
-# Test sandboxes (temporary HOME, file:// remotes). Never leaves this folder.
+# Test and drill sandboxes (temporary HOME, file:// remotes, restored chats).
 .tmp/
+# Private working notes; never published.
+notes/
 *.log
 .DS_Store
-notes/

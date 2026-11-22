@@ -1,126 +1,173 @@
 # cloud-sessions
 
-**Lose your laptop, keep your Claude Code chats.**
+**Encrypted, automatic backup of your Claude Code chats to a private GitHub repo you own. Restore them on any machine.**
 
-Claude Code keeps every chat only on your computer, in `~/.claude`, and deletes chats older than 30 days. cloud-sessions quietly copies them, **encrypted**, to a **private GitHub repo that you own**. On a new laptop you install it, run two commands, and `/resume` shows your old chats again.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Version](https://img.shields.io/badge/version-0.3.4-informational)
+![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-d97757)
+![Platforms](https://img.shields.io/badge/tested-Windows%2011-success)
 
-> **Status: early (v0.3.4).** Tested on Windows 11. macOS and Linux are supported by the code but not tested yet. Issues and feedback are welcome.
+Claude Code keeps every conversation only on your computer, in `~/.claude`, and deletes conversations older than 30 days. If the laptop dies, your chats, project memory and settings go with it.
 
-## Quick start (about 5 minutes)
+cloud-sessions is a Claude Code plugin that backs all of that up in the background:
+- **Encrypted:** your chats are encrypted before they leave your machine.
+- **Small:** each reply adds a few kilobytes to the backup.
+- **Restorable:** on a new laptop, one command brings everything back, and `/resume` picks up where you left off.
 
-You need **Claude Code**, **Git**, and the **GitHub CLI** (`gh`):
+## Features
+
+- **Automatic.** It backs up after every reply, plus a 5-minute safety-net timer. That covers the terminal, the VS Code panel, the desktop app, and sessions that were already open.
+- **Private by design.** Your data lives in your own private GitHub repos, AES-256 encrypted, with the key kept in a separate repo. Setup refuses to use a public repo.
+- **Low footprint.** Chats only grow, so each backup uploads only the new part, about 1–4 KB per reply. Nothing ever blocks your session.
+- **Faithful restore.** Restored files are byte-identical to the originals and keep their dates. Restore maps each project to its new folder, and can `git clone` the repos that lived in your project folders.
+- **Never loses history.** Deletions never propagate, so Claude Code's local cleanup can't erase the backup.
+- **No extra software.** It needs only `bash`, `git`, `openssl` and `ssh`, which ship with Git, plus the GitHub CLI for setup.
+
+## Quick start
+
+**Requirements:** [Claude Code](https://claude.com/claude-code), Git, and the [GitHub CLI](https://cli.github.com) (`gh`).
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| Git | already there (Claude Code needs Git for Windows) | `xcode-select --install` | your package manager |
-| GitHub CLI | `winget install GitHub.cli` | `brew install gh` | [cli.github.com](https://cli.github.com) |
+| Git | included with Git for Windows (required by Claude Code) | `xcode-select --install` | your package manager |
+| GitHub CLI | `winget install GitHub.cli`, then restart VS Code or your terminal | `brew install gh` | [cli.github.com](https://cli.github.com) |
 
-On Windows, restart VS Code (or your terminal) after installing `gh`, so it can be found.
-
-1. **Sign in to GitHub** once, in any terminal: `gh auth login` (choose GitHub.com, then Login with a web browser).
-2. **Install the plugin** by typing these in any Claude Code chat:
+1. **Sign in to GitHub** once, in a terminal:
+   ```bash
+   gh auth login
+   ```
+2. **Install the plugin** from any Claude Code chat:
    ```
    /plugin marketplace add Rajneesh100/cloud-sessions
    /plugin install cloud-sessions@cloud-sessions
    ```
-3. **Open a new chat** (so the plugin loads) and run:
+3. **Open a new chat** so the plugin loads, then run:
    ```
    /cloud-sessions:setup
    ```
+   This creates two private repos, `claude-sessions-data` and `claude-sessions-vault`, uploads the first backup and turns on the timer.
 4. **Check it works:**
    ```
    /cloud-sessions:status
    ```
    The `timer:` line should say `on`, and the `last push:` line should end with `(ok)`.
 
-That's it. From now on every chat is backed up within seconds of each reply, or within 5 minutes at most. That covers chats in the terminal, the VS Code panel, the desktop app, and chats that were already open.
+> **Let Claude do it:** paste this into Claude Code:
+> *Set up the cloud-sessions plugin for me by following https://github.com/Rajneesh100/cloud-sessions/blob/main/CLAUDE.md*
 
-**Prefer to let Claude do it?** Paste this into Claude Code:
-> Set up the cloud-sessions plugin for me by following https://github.com/Rajneesh100/cloud-sessions/blob/main/CLAUDE.md
+## Restoring on a new machine
 
-## On a new laptop
-
-Do steps 1 to 3 above. Setup finds your existing backup. Then run:
+Run steps 1–3 of the quick start. Setup detects the existing backup and pauses syncing until you restore. Then run:
 
 ```
 /cloud-sessions:restore
 ```
 
-It shows where each project will go and asks you to confirm.
-- **Where projects go:** back to the same path under your home folder if that folder already exists, otherwise `~/restored/<name>`. You can pick any folder per project before confirming.
-- **Repos:** it can also `git clone` the repos that were in your project folders.
-- **Settings:** if the new laptop already has a `settings.json`, your old one is saved next to it as `settings.json.restored`, and Claude offers to merge them.
+Restore shows a plan and asks you to confirm it.
 
-Then open a project folder and type `/resume` (or use the past-conversations list in VS Code) to continue an old chat. Plugins aren't restored; reinstall the ones you use.
+| | What happens |
+|---|---|
+| Project folders | Each goes back to the same path under your home folder if that folder exists, otherwise to `~/restored/<name>`. You can choose any folder per project. |
+| Repositories | Optionally `git clone`d into place on their original branch. Commits that were never pushed are reported, since they can't be recreated. |
+| Settings | If the new machine already has a `settings.json`, the old one is saved as `settings.json.restored`, and Claude offers to merge them. |
+
+Then open a project folder and use `/resume`, or the past-conversations list in VS Code. Plugins are not restored; reinstall the ones you use.
 
 ## What is backed up
 
-| Backed up | Not backed up |
+| Backed up | Never backed up |
 |---|---|
-| every chat, including subagent chats and tool output | your Claude login and any `.credentials.json` |
-| per-project memory | `~/.claude.json` (MCP servers, per-project trust) |
-| `settings.json`, `CLAUDE.md`, keybindings | `*.local.json`, `.env*`, keys |
-| your agents, commands, skills, hooks, rules, output styles, plans, todos | `/rewind` checkpoints (`file-history`), caches |
-| which git repos were in each project folder (branch + remote URL) | your project files themselves (they live in your own git repos) |
-| the list of plugin marketplaces you added | installed plugins (reinstall them on a new laptop) |
+| All conversations, including subagent conversations and tool output | Your Claude login (`.credentials.json`) |
+| Per-project memory | `~/.claude.json` (MCP servers, per-project trust) |
+| `settings.json`, `CLAUDE.md`, keybindings | `*.local.json`, `.env*`, private keys |
+| Agents, commands, skills, hooks, rules, output styles, plans, todos | `/rewind` checkpoints (`file-history`), caches |
+| The git repos in each project folder (path, branch, commit, remote URL) | Your project files (they live in their own git repos) |
+| The list of plugin marketplaces you added | Installed plugins |
 
 ## Commands
 
-| In Claude Code | What it does |
+| Command | Description |
 |---|---|
-| `/cloud-sessions:status` | is it working? last backup, timer, warnings |
-| `/cloud-sessions:sync` | back up right now |
-| `/cloud-sessions:verify` | download and decrypt the backup, and check it matches your chats |
-| `/cloud-sessions:pause` / `/cloud-sessions:resume` | stop or restart uploads. Anything written while paused is uploaded when you resume |
-| `/cloud-sessions:schedule` | turn the 5-minute timer `on` or `off` |
-| `/cloud-sessions:restore` | bring a backup onto this machine |
+| `/cloud-sessions:setup` | First-time setup, or connect a new machine to an existing backup |
+| `/cloud-sessions:status` | Last backup, timer state, warnings |
+| `/cloud-sessions:sync` | Back up now and wait for it to reach GitHub |
+| `/cloud-sessions:verify` | Decrypt the backup and check it matches your local conversations |
+| `/cloud-sessions:restore` | Restore a backup onto this machine |
+| `/cloud-sessions:pause` / `/cloud-sessions:resume` | Stop or restart uploads. Anything written while paused is uploaded on resume |
+| `/cloud-sessions:schedule` | Turn the 5-minute timer `on` or `off`, or show its `status` |
 
-In a terminal, the same commands are available after setup:
+All commands also work from a terminal after setup:
 
 ```bash
-bash ~/.cloud-sessions/bin/cloud-sessions status            # macOS, Linux, Git Bash
+bash ~/.cloud-sessions/bin/cloud-sessions status        # macOS, Linux, Git Bash
 ```
 ```powershell
 & "C:\Program Files\Git\bin\bash.exe" "$HOME\.cloud-sessions\bin\cloud-sessions" status   # Windows PowerShell
 ```
 
-## Is my data safe?
+## How it works
 
-- **Two private repos:**
-  - `claude-sessions-data` holds your files encrypted. File and folder names stay readable.
-  - `claude-sessions-vault` holds the key.
-  - Setup refuses to use a repo that isn't private.
-- **Your GitHub login unlocks both repos.** Turn on [two-factor authentication](https://github.com/settings/security).
-- **What the encryption protects against:** if the data repo is ever leaked, forked or made public, what your chats say stays unreadable without the separate vault. Project folder paths, file names, sizes and times are visible.
-- **Recovery code:** print it in your own terminal, never in a chat, and save it in a password manager:
-  - Git Bash, macOS or Linux: `bash ~/.cloud-sessions/bin/cloud-sessions recovery-code`
-  - Windows PowerShell: `& "C:\Program Files\Git\bin\bash.exe" "$HOME\.cloud-sessions\bin\cloud-sessions" recovery-code`
+```mermaid
+flowchart LR
+    A["Claude Code<br/>(terminal, IDE, desktop app)"] -- "hooks after each reply" --> W
+    T["OS timer<br/>every 5 min"] -- "only if something changed" --> W
+    W["Background worker<br/>encrypts only the new bytes"] -- "git push (SSH deploy key)" --> D[("claude-sessions-data<br/>private, encrypted")]
+    V[("claude-sessions-vault<br/>private, holds the key")] -. "fetched with your gh login<br/>at setup and restore" .-> W
+```
 
-  If the vault repo is ever lost, save the code in a file and run `/cloud-sessions:setup --key-file <that file>`.
+1. **Hooks fire.** Claude Code runs the plugin's hooks at session start, on each prompt, and when Claude finishes. A hook only marks that something changed and starts a background worker, then returns immediately.
+2. **The worker batches changes.** It waits for 10 seconds of quiet, or at most 60 seconds.
+3. **Only new bytes are encrypted.** For each changed conversation, the worker encrypts only the bytes added since the last backup: gzip, then AES-256-CTR, then HMAC-SHA256. They are stored as an immutable chunk.
+4. **One commit, one push.** The worker writes one commit with `git fast-import` and pushes it to its machine's own branch, `m/<machine-id>`. A per-machine SSH deploy key can write only to the data repo.
+5. **The timer is the safety net.** A Windows scheduled task, macOS LaunchAgent or cron job runs the same check every 5 minutes. It catches sessions where hooks never fired.
+6. **Restore reassembles everything.** It merges every machine's branch, decrypts, rebuilds each file, and maps old project folders to new ones.
 
-Details, including what an attacker could see, are in [SECURITY.md](SECURITY.md). The encryption uses standard tools (openssl AES-256-CTR + HMAC-SHA256) but has not been independently audited.
+The on-disk format is specified in [FORMAT.md](FORMAT.md). cloud-sessions is backup and restore; it is not live two-way sync between machines that are in use at the same time.
 
-## Lost a laptop?
+## Security
 
-1. **Cut the laptop off from GitHub:**
-   - Open `claude-sessions-data` → Settings → Deploy keys, and delete the key named `cloud-sessions <that machine>`.
-   - Revoke **GitHub CLI** at [github.com/settings/applications](https://github.com/settings/applications), and sign out other sessions at [github.com/settings/sessions](https://github.com/settings/sessions). Its `gh` login could otherwise still reach both repos.
-2. **Treat the chats on it as exposed.** That laptop's disk holds your chats unencrypted, like any Claude Code install.
-3. On the new laptop, follow [On a new laptop](#on-a-new-laptop).
+- **Two separate private repos.** Your conversations live in `claude-sessions-data`, encrypted. The key lives in `claude-sessions-vault`.
+- **Your GitHub login is the root of trust.** It unlocks the vault on a new machine, so there is no passphrase to lose. **Enable [two-factor authentication](https://github.com/settings/security).**
+- **What a leak would expose.** If the data repo leaked on its own, conversation contents would stay unreadable. File names, project folder paths, sizes and timestamps are visible.
+- **Recovery code.** Save it in a password manager. Print it in your own terminal, never in a chat:
+  ```bash
+  bash ~/.cloud-sessions/bin/cloud-sessions recovery-code
+  ```
+  If the vault repo is ever lost, `setup --key-file <file>` restores access.
+- **Not independently audited.** The encryption uses standard primitives through the `openssl` command line.
 
-## Test your backup for real
+The full threat model and known limitations are in [SECURITY.md](SECURITY.md). Report vulnerabilities privately through the repo's **Security → Report a vulnerability** page.
 
-The recovery drill first runs a normal backup. Then it downloads that backup from GitHub and restores it onto a pretend new machine inside the repo's `.tmp` folder, and compares every file with your real ones.
-- It doesn't touch your real `~/.claude`.
-- Apart from that first backup, it doesn't write to GitHub.
-- It needs bash 4+ (macOS: `brew install bash`).
+### If a machine is lost or stolen
+
+1. **Revoke its access to the backup.** In `claude-sessions-data`, open Settings → Deploy keys and delete the key named `cloud-sessions <machine>`.
+2. **Revoke its GitHub login.** Revoke **GitHub CLI** at [github.com/settings/applications](https://github.com/settings/applications), and sign out other sessions at [github.com/settings/sessions](https://github.com/settings/sessions).
+3. **Treat its local conversations as exposed.** Claude Code stores them unencrypted on disk.
+
+## Testing
 
 ```bash
-gh repo clone Rajneesh100/cloud-sessions
-cd cloud-sessions
-bash tests/drill.sh --clone        # ends with DRILL PASSED
+bash tests/run.sh           # end-to-end suite, about 3 min, fully sandboxed (file:// remotes)
+bash tests/drill.sh --clone # recovery drill against your real backup (bash 4+)
 ```
-In Windows PowerShell, run the last line as `& "C:\Program Files\Git\bin\bash.exe" tests/drill.sh --clone`. The sandbox holds unencrypted copies of your chats, so delete `.tmp/drill` when you're done.
+
+- **`run.sh`** runs 69 checks. They cover:
+  - byte-identical round trips and the size of each push
+  - files that are never synced, and confirming GitHub only ever sees encrypted data
+  - concurrency and crash recovery
+  - wrong keys and recovery codes
+  - Windows path handling, and restoring onto a second machine with repo cloning
+- **`drill.sh`** first runs a normal backup. It then downloads the backup from GitHub and restores it onto a pretend new machine under `.tmp/drill`. Finally it compares every file with your live `~/.claude`. It ends with `DRILL PASSED`. Delete `.tmp/drill` afterwards, because it holds unencrypted copies.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `/cloud-sessions:*` commands not found | Start a new chat after installing the plugin. |
+| `last push: … FAILED` | Run `/cloud-sessions:status`. Some networks block SSH (port 22). |
+| `timer: OFF` | `/cloud-sessions:schedule on` |
+| Status says **on hold** | An existing backup was found on this machine: run `/cloud-sessions:restore`. |
+| `gh` not found on Windows | Restart VS Code or your terminal after installing the GitHub CLI. |
 
 ## Uninstall
 
@@ -129,27 +176,49 @@ In Windows PowerShell, run the last line as `& "C:\Program Files\Git\bin\bash.ex
 /plugin uninstall cloud-sessions@cloud-sessions
 /plugin marketplace remove cloud-sessions
 ```
-- **Local files:** delete `~/.cloud-sessions` (PowerShell: `Remove-Item -Recurse -Force $HOME\.cloud-sessions`).
-- **This machine's key:** on GitHub, delete its deploy key in `claude-sessions-data` → Settings → Deploy keys.
-- **The backup itself:** it stays on GitHub. Delete the two repos there if you want it gone.
 
-## How it works
+- **Local files:** delete `~/.cloud-sessions`.
+- **This machine's key:** remove its deploy key in `claude-sessions-data` → Settings → Deploy keys.
+- **The backup:** it stays on GitHub. Delete both repos to remove it completely.
 
-- **After each reply,** Claude Code runs the plugin's hooks. They start a small background job, so your chat never waits.
-- **Only new text is uploaded.** Chats only grow, so each backup encrypts just what was added since the last one, about 1–4 KB per reply. Nothing is ever deleted from the backup, even when Claude Code cleans up old chats locally.
-- **A 5-minute timer is the safety net.** It is a Windows scheduled task, a macOS LaunchAgent, or a cron job. It does nothing unless a chat changed. On macOS it never looks inside your project folders, so it won't trigger privacy prompts.
-- **Each machine writes to its own branch,** so two laptops never conflict.
-- **Requirements:** `bash`, `git`, `openssl`, `gzip` and `ssh`, which come with Git (Git Bash on Windows). `gh` is needed for setup and restore.
+## Project structure
 
-This is backup and restore. It is not live two-way sync between two machines in use at the same time. The repo format is in [FORMAT.md](FORMAT.md).
-
-## Development
-
-```bash
-bash tests/run.sh        # about 3 min; sandboxed under ./.tmp; ends with "passed: N  failed: 0"
 ```
-Claude Code runs an installed copy of the plugin. After changing the code, bump the version in `.claude-plugin/plugin.json` and `bin/cloud-sessions`, then run `claude plugin marketplace update cloud-sessions` and `claude plugin update cloud-sessions@cloud-sessions`, then start a new chat. [CHANGELOG.md](CHANGELOG.md) lists changes.
+cloud-sessions/
+├── bin/cloud-sessions          # the implementation: a single portable bash script
+├── hooks/hooks.json            # Claude Code hook wiring (session start, prompt, stop, compact, end)
+├── commands/*.md               # the /cloud-sessions:* slash commands (Claude is the UI)
+├── .claude-plugin/
+│   ├── plugin.json             # plugin manifest
+│   └── marketplace.json        # lets this repo act as its own plugin marketplace
+├── tests/
+│   ├── run.sh                  # sandboxed end-to-end test suite
+│   └── drill.sh                # recovery drill against your real backup
+├── CLAUDE.md                   # setup guide for Claude agents, plus contributor notes
+├── FORMAT.md                   # repository format specification (v1)
+├── SECURITY.md                 # threat model and known limitations
+└── CHANGELOG.md
+```
+
+## Status and roadmap
+
+| Platform | Status |
+|---|---|
+| Windows 11 (Git Bash) | Tested: backup, timer, restore, recovery drill |
+| macOS | Supported in code, not yet tested |
+| Linux | Supported in code, not yet tested |
+
+Planned:
+- support for the Codex CLI
+- keeping the key in the OS keychain instead of a protected file
+- passing keys to `openssl` through pipes instead of command-line arguments
+
+## Contributing
+
+Issues and pull requests are welcome.
+- **Before opening a PR,** run `bash tests/run.sh` and make sure it ends with `failed: 0`.
+- **Read the contributor notes** in [CLAUDE.md](CLAUDE.md#working-on-this-repo). They cover hook rules, Windows quirks and how to release a change.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+[MIT](LICENSE)
