@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5
+- Plugin icon (`.claude-plugin/icon.png`).
+- `plugin.json` declares the hosts the plugin contacts: `github.com` and `api.github.com`.
+- The marketplace manifest has a description.
+- Tests: T20 no longer uses `sed -i`, so the suite passes on macOS.
+
 ## 0.3.4
 - `/cloud-sessions:schedule off` now really turns the timer off: the argument was not passed through before.
 - Passwords or tokens inside git remote URLs (`https://user:token@host/...`) are never recorded in the workspace list.

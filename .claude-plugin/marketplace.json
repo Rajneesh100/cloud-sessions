@@ -1,6 +1,7 @@
 {
   "name": "cloud-sessions",
   "owner": { "name": "Rajneesh100" },
+  "metadata": { "description": "Encrypted backup and restore of Claude Code sessions to your own private GitHub repos." },
   "plugins": [
     {
       "name": "cloud-sessions",

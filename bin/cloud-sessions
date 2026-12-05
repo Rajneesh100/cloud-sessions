@@ -8,7 +8,7 @@
 # Portable bash (3.2+) plus git, openssl, gzip and coreutils. gh is used only
 # by setup and restore.
 
-CS_VERSION=0.3.4
+CS_VERSION=0.3.5
 set -u
 umask 077
 

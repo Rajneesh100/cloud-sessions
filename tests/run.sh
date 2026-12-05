@@ -289,7 +289,9 @@ rm -rf "$WS1/tokrepo"
 
 echo "T20 an older plugin copy never replaces a newer worker"
 machine 1
-sed -i 's/^CS_VERSION=.*/CS_VERSION=99.0.0/' "$CLOUD_SESSIONS_HOME/bin/cloud-sessions"
+# no "sed -i": BSD (macOS) and GNU sed disagree on its syntax
+sed 's/^CS_VERSION=.*/CS_VERSION=99.0.0/' "$CLOUD_SESSIONS_HOME/bin/cloud-sessions" > "$CLOUD_SESSIONS_HOME/bin/cloud-sessions.t20" \
+  && cat "$CLOUD_SESSIONS_HOME/bin/cloud-sessions.t20" > "$CLOUD_SESSIONS_HOME/bin/cloud-sessions"; rm -f "$CLOUD_SESSIONS_HOME/bin/cloud-sessions.t20"
 $CS resume >/dev/null 2>&1
 check "newer worker kept" grep -q '^CS_VERSION=99.0.0' "$CLOUD_SESSIONS_HOME/bin/cloud-sessions"
 stop_workers; rm -f "$CLOUD_SESSIONS_HOME/bin/cloud-sessions"
